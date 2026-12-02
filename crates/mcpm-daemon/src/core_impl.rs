@@ -26,30 +26,45 @@ impl RealCoreOps {
     }
 
     fn harness_status(&self, h: &harness::HarnessDef, snaps: &[snapshot::Snapshot]) -> Value {
+        let detected = harness::detected(h);
+        let targets = if detected {
+            harness::target_files(h)
+        } else {
+            vec![]
+        };
         let mut files = vec![];
-        let mut has_manager = false;
+        let mut any_manager = false;
+        let mut all_targets_have_manager = !targets.is_empty();
         for f in &h.files {
+            let is_target = targets.iter().any(|t| t.path == f.path);
             let Ok(text) = std::fs::read_to_string(&f.path) else {
+                if is_target {
+                    all_targets_have_manager = false;
+                }
                 continue;
             };
             let names: Vec<String> = edit::entries(&text, f)
                 .map(|e| e.into_keys().collect())
                 .unwrap_or_default();
-            has_manager |= names.iter().any(|n| n == MANAGER_ENTRY);
+            let file_has_manager = names.iter().any(|n| n == MANAGER_ENTRY);
+            any_manager |= file_has_manager;
+            if is_target && !file_has_manager {
+                all_targets_have_manager = false;
+            }
             files.push(json!({ "path": f.path, "entries": names }));
         }
         let taken = snaps
             .iter()
             .any(|s| s.operation == "takeover" && s.files.iter().any(|f| f.harness == h.id));
-        let state = match (has_manager, taken) {
-            (true, true) => "takenOver",
-            (true, false) => "connected",
-            (false, _) => "notConnected",
+        let state = match (any_manager, all_targets_have_manager, taken) {
+            (true, true, true) => "takenOver",
+            (true, _, _) => "connected",
+            (false, _, _) => "notConnected",
         };
         json!({
             "id": h.id,
             "label": h.label,
-            "detected": harness::detected(h),
+            "detected": detected,
             "state": state,
             "files": files,
         })
@@ -169,5 +184,44 @@ mod tests {
                 .is_empty()
         );
         assert!(o.plan_takeover("nope").is_err());
+    }
+
+    #[test]
+    fn partial_antigravity_profile_drops_out_of_taken_over() {
+        let d = tempfile::tempdir().unwrap();
+        let o = ops(d.path());
+        let standalone = o.core.home.join(".gemini/antigravity/mcp_config.json");
+        std::fs::create_dir_all(standalone.parent().unwrap()).unwrap();
+        std::fs::write(&standalone, "{}").unwrap();
+
+        o.apply_takeover("antigravity").unwrap();
+        let state_of = |ops: &RealCoreOps| -> String {
+            ops.harnesses()
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["id"] == "antigravity")
+                .unwrap()["state"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(state_of(&o), "takenOver");
+
+        // A new T3 Code isolated Antigravity profile appears without `mcpm`.
+        let t3_cfg = o
+            .core
+            .home
+            .join(".t3/userdata/providers/antigravity/abc123/config/mcp_config.json");
+        std::fs::create_dir_all(t3_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&t3_cfg, "").unwrap();
+
+        assert_eq!(state_of(&o), "connected");
+
+        o.apply_takeover("antigravity").unwrap();
+        assert_eq!(state_of(&o), "takenOver");
+        let text = std::fs::read_to_string(&t3_cfg).unwrap();
+        assert!(text.contains("http://127.0.0.1:39494/mcp/antigravity"));
     }
 }

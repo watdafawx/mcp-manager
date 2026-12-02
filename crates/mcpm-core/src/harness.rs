@@ -115,6 +115,17 @@ pub fn registry(home: &Path, appdata: &Path) -> Vec<HarnessDef> {
                     f.path = home.join(p);
                     files.push(f);
                 }
+                for dir in t3_antigravity_dirs(home) {
+                    let mut f = files[0].clone();
+                    f.path = dir.join("config/mcp_config.json");
+                    files.push(f);
+                    let acp_cfg = dir.join("antigravity-acp/mcp_config.json");
+                    if acp_cfg.exists() {
+                        let mut f = files[0].clone();
+                        f.path = acp_cfg;
+                        files.push(f);
+                    }
+                }
             }
             HarnessDef {
                 id: id.into(),
@@ -123,6 +134,51 @@ pub fn registry(home: &Path, appdata: &Path) -> Vec<HarnessDef> {
             }
         })
         .collect()
+}
+/// Lists T3 Code's isolated Antigravity `--gemini-dir` profile directories in sorted order.
+fn t3_antigravity_dirs(home: &Path) -> Vec<PathBuf> {
+    let root = home.join(".t3/userdata/providers/antigravity");
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return vec![];
+    };
+    let mut dirs: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+/// Selects the global config files that takeover and status should manage for a harness.
+///
+/// Multi-profile harnesses (files in distinct parent directories, like Antigravity standalone +
+/// Antigravity under T3 Code) include every profile whose file or parent directory exists.
+/// Single-profile format-alternative harnesses (like OpenCode `.jsonc`/`.json`) include only
+/// existing files, falling back to the primary file when none exist.
+pub fn target_files(h: &HarnessDef) -> Vec<&HarnessFile> {
+    let global: Vec<&HarnessFile> = h
+        .files
+        .iter()
+        .filter(|f| f.scope == Scope::Global)
+        .collect();
+    if global.is_empty() {
+        return vec![];
+    }
+    let first_parent = global[0].path.parent();
+    let multi_profile = global.iter().any(|f| f.path.parent() != first_parent);
+    let selected: Vec<&HarnessFile> = if multi_profile {
+        global
+            .iter()
+            .copied()
+            .filter(|f| f.path.exists() || f.path.parent().is_some_and(|p| p.is_dir()))
+            .collect()
+    } else {
+        global.iter().copied().filter(|f| f.path.exists()).collect()
+    };
+    if selected.is_empty() {
+        vec![global[0]]
+    } else {
+        selected
+    }
 }
 /// Detects existing config files or an existing harness profile/install directory.
 pub fn detected(h: &HarnessDef) -> bool {
@@ -178,5 +234,27 @@ mod tests {
                 .len(),
             3
         );
+    }
+    #[test]
+    fn t3_antigravity_profiles_discovered() {
+        let d = tempfile::tempdir().unwrap();
+        let p1 = d
+            .path()
+            .join(".t3/userdata/providers/antigravity/aaa111/config");
+        let p2 = d
+            .path()
+            .join(".t3/userdata/providers/antigravity/bbb222/config");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        std::fs::write(p1.join("mcp_config.json"), "").unwrap();
+
+        let r = super::registry(d.path(), d.path());
+        let ag = r.iter().find(|h| h.id == "antigravity").unwrap();
+        assert_eq!(ag.files.len(), 5);
+        assert!(super::detected(ag));
+        let targets = super::target_files(ag);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].path, p1.join("mcp_config.json"));
+        assert_eq!(targets[1].path, p2.join("mcp_config.json"));
     }
 }

@@ -225,3 +225,46 @@ fn manager_entry_shapes() {
         serde_json::json!(["bridge", "--harness", "claude-desktop"])
     );
 }
+
+#[test]
+fn antigravity_t3_profile_takeover_and_restore() {
+    let (_d, c) = fixture();
+    let standalone = c.home.join(".gemini/antigravity/mcp_config.json");
+    let t3_empty = c
+        .home
+        .join(".t3/userdata/providers/antigravity/hash1/config/mcp_config.json");
+    let t3_missing_dir = c
+        .home
+        .join(".t3/userdata/providers/antigravity/hash2/config");
+    let t3_missing = t3_missing_dir.join("mcp_config.json");
+    write(
+        &standalone,
+        r#"{"mcpServers":{"existing":{"command":"npx","args":["demo"]}}}"#,
+    );
+    write(&t3_empty, "");
+    fs::create_dir_all(&t3_missing_dir).unwrap();
+
+    let h = harness(&c, "antigravity");
+    assert!(harness::detected(&h));
+    let s = take(&c, &h);
+    assert_eq!(s.files.len(), 3);
+
+    for path in [&standalone, &t3_empty, &t3_missing] {
+        let text = fs::read_to_string(path).unwrap();
+        let doc = edit::read(&text, harness::Format::Json).unwrap();
+        assert_eq!(
+            doc["mcpServers"]["mcpm"]["serverUrl"],
+            "http://127.0.0.1:39494/mcp/antigravity"
+        );
+    }
+    assert_eq!(store::load(&c.state_dir).unwrap().servers.len(), 1);
+
+    restore::restore(&c, &s, false).unwrap();
+    assert_eq!(fs::read_to_string(&t3_empty).unwrap(), "");
+    assert!(!t3_missing.exists());
+    assert!(
+        fs::read_to_string(&standalone)
+            .unwrap()
+            .contains("existing")
+    );
+}

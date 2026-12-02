@@ -31,14 +31,7 @@ pub fn plan_takeover(
     let config = store::load(&core.state_dir)?;
     let env = std::env::vars().collect();
     let mut files = vec![];
-    let existing = harness.files.iter().any(|f| f.path.exists());
-    for (index, file) in harness.files.iter().enumerate() {
-        if file.scope == Scope::Project
-            || (existing && !file.path.exists())
-            || (!existing && index > 0)
-        {
-            continue;
-        }
+    for file in crate::harness::target_files(harness) {
         let original = read_optional(&file.path)?;
         let text = std::str::from_utf8(original.as_deref().unwrap_or_default())?;
         let mut final_text = text.to_string();
