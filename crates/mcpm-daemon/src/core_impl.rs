@@ -304,6 +304,10 @@ mod tests {
         // Explicit restore removes `mcpm` everywhere: sync must NOT fight restore.
         o.restore(&json!({ "harness": "antigravity" })).unwrap();
         assert_eq!(o.sync_takeovers(), (vec![], vec![]));
-        assert!(!std::fs::read_to_string(&standalone).unwrap().contains("mcpm"));
+        assert!(
+            !std::fs::read_to_string(&standalone)
+                .unwrap()
+                .contains("mcpm")
+        );
     }
 }

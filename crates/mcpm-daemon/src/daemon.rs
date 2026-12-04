@@ -244,9 +244,8 @@ impl RunningDaemon {
                     let mut next_errors = std::collections::HashMap::new();
                     for (id, msg) in errors {
                         if last_errors.get(&id).map(String::as_str) != Some(msg.as_str()) {
-                            st.log.warn(&format!(
-                                "auto re-apply takeover for {id} failed: {msg}"
-                            ));
+                            st.log
+                                .warn(&format!("auto re-apply takeover for {id} failed: {msg}"));
                         }
                         next_errors.insert(id, msg);
                     }
