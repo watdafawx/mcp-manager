@@ -13,6 +13,14 @@ pub struct RealCoreOps {
     pub exe: PathBuf,
 }
 
+struct HarnessInspection {
+    detected: bool,
+    any_manager: bool,
+    all_targets_have_manager: bool,
+    taken: bool,
+    files: Vec<Value>,
+}
+
 impl RealCoreOps {
     pub fn new(core: Core, exe: PathBuf) -> Self {
         Self { core, exe }
@@ -25,7 +33,11 @@ impl RealCoreOps {
             .ok_or_else(|| OpError::Invalid(format!("unknown harness `{id}`")))
     }
 
-    fn harness_status(&self, h: &harness::HarnessDef, snaps: &[snapshot::Snapshot]) -> Value {
+    fn inspect_harness(
+        &self,
+        h: &harness::HarnessDef,
+        snaps: &[snapshot::Snapshot],
+    ) -> HarnessInspection {
         let detected = harness::detected(h);
         let targets = if detected {
             harness::target_files(h)
@@ -56,7 +68,18 @@ impl RealCoreOps {
         let taken = snaps
             .iter()
             .any(|s| s.operation == "takeover" && s.files.iter().any(|f| f.harness == h.id));
-        let state = match (any_manager, all_targets_have_manager, taken) {
+        HarnessInspection {
+            detected,
+            any_manager,
+            all_targets_have_manager,
+            taken,
+            files,
+        }
+    }
+
+    fn harness_status(&self, h: &harness::HarnessDef, snaps: &[snapshot::Snapshot]) -> Value {
+        let info = self.inspect_harness(h, snaps);
+        let state = match (info.any_manager, info.all_targets_have_manager, info.taken) {
             (true, true, true) => "takenOver",
             (true, _, _) => "connected",
             (false, _, _) => "notConnected",
@@ -64,9 +87,9 @@ impl RealCoreOps {
         json!({
             "id": h.id,
             "label": h.label,
-            "detected": detected,
+            "detected": info.detected,
             "state": state,
-            "files": files,
+            "files": info.files,
         })
     }
 }
@@ -129,6 +152,25 @@ impl CoreOps for RealCoreOps {
             ));
         };
         to_value(results.map_err(fail)?)
+    }
+
+    fn sync_takeovers(&self) -> (Vec<String>, Vec<(String, String)>) {
+        let snaps = match snapshot::list(&self.core.state_dir) {
+            Ok(s) => s,
+            Err(e) => return (vec![], vec![("snapshots".into(), format!("{e:#}"))]),
+        };
+        let mut updated = vec![];
+        let mut errors = vec![];
+        for h in harness::registry(&self.core.home, &self.core.appdata) {
+            let info = self.inspect_harness(&h, &snaps);
+            if info.detected && info.any_manager && info.taken && !info.all_targets_have_manager {
+                match takeover::takeover(&self.core, &h, &self.exe) {
+                    Ok(_) => updated.push(h.id),
+                    Err(e) => errors.push((h.id, format!("{e:#}"))),
+                }
+            }
+        }
+        (updated, errors)
     }
 }
 
@@ -223,5 +265,45 @@ mod tests {
         assert_eq!(state_of(&o), "takenOver");
         let text = std::fs::read_to_string(&t3_cfg).unwrap();
         assert!(text.contains("http://127.0.0.1:39494/mcp/antigravity"));
+    }
+
+    #[test]
+    fn sync_takeovers_auto_reapplies_new_profile_and_respects_restore() {
+        let d = tempfile::tempdir().unwrap();
+        let o = ops(d.path());
+        let standalone = o.core.home.join(".gemini/antigravity/mcp_config.json");
+        std::fs::create_dir_all(standalone.parent().unwrap()).unwrap();
+        std::fs::write(&standalone, "{}").unwrap();
+
+        // Not taken over yet: sync must not touch it.
+        assert_eq!(o.sync_takeovers(), (vec![], vec![]));
+
+        o.apply_takeover("antigravity").unwrap();
+        assert_eq!(o.sync_takeovers(), (vec![], vec![]));
+
+        // A new T3 Code isolated Antigravity profile appears without `mcpm`.
+        let t3_cfg = o
+            .core
+            .home
+            .join(".t3/userdata/providers/antigravity/newprof/config/mcp_config.json");
+        std::fs::create_dir_all(t3_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&t3_cfg, "").unwrap();
+
+        let (updated, errors) = o.sync_takeovers();
+        assert_eq!(updated, vec!["antigravity"]);
+        assert!(errors.is_empty());
+        assert!(
+            std::fs::read_to_string(&t3_cfg)
+                .unwrap()
+                .contains("http://127.0.0.1:39494/mcp/antigravity")
+        );
+
+        // Idempotent once all profiles have `mcpm`.
+        assert_eq!(o.sync_takeovers(), (vec![], vec![]));
+
+        // Explicit restore removes `mcpm` everywhere: sync must NOT fight restore.
+        o.restore(&json!({ "harness": "antigravity" })).unwrap();
+        assert_eq!(o.sync_takeovers(), (vec![], vec![]));
+        assert!(!std::fs::read_to_string(&standalone).unwrap().contains("mcpm"));
     }
 }

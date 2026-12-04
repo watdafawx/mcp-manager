@@ -90,14 +90,22 @@ pub fn restore(core: &Core, s: &Snapshot, keep_in_manager: bool) -> Result<Vec<R
     store::save(&core.state_dir, &config)?;
     Ok(results)
 }
-/// Restores the latest takeover snapshot for a harness.
+/// Restores a harness, unwinding every takeover snapshot since its last restore (newest first).
 pub fn restore_harness(core: &Core, harness: &str, keep: bool) -> Result<Vec<RestoreResult>> {
-    let snapshot = snapshot::list(&core.state_dir)?
+    let snaps: Vec<Snapshot> = snapshot::list(&core.state_dir)?
         .into_iter()
         .rev()
-        .find(|s| s.operation == "takeover" && s.files.iter().any(|f| f.harness == harness))
-        .ok_or_else(|| anyhow::anyhow!("no takeover snapshot for harness"))?;
-    restore(core, &snapshot, keep)
+        .filter(|s| s.files.iter().any(|f| f.harness == harness))
+        .take_while(|s| s.operation == "takeover")
+        .collect();
+    if snaps.is_empty() {
+        anyhow::bail!("no takeover snapshot for harness");
+    }
+    let mut out = vec![];
+    for s in &snaps {
+        out.extend(restore(core, s, keep)?);
+    }
+    Ok(out)
 }
 /// Restores every harness, unwinding takeover snapshots newest first.
 pub fn restore_all(core: &Core, keep: bool) -> Result<Vec<RestoreResult>> {

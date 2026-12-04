@@ -29,6 +29,11 @@ pub trait CoreOps: Send + Sync + 'static {
     fn delete_snapshot(&self, id: &str) -> OpResult;
     /// `req` is one of `{"harness": id}`, `{"all": true}`, `{"snapshot": id}`, optional `"keepInManager": bool`.
     fn restore(&self, req: &Value) -> OpResult;
+    /// Re-applies takeover for any previously taken-over harness that now has a profile missing
+    /// `mcpm` (e.g. a newly created T3 Code Antigravity profile). Returns `(updated, errors)`.
+    fn sync_takeovers(&self) -> (Vec<String>, Vec<(String, String)>) {
+        (vec![], vec![])
+    }
 }
 
 /// Placeholder until `mcpm-core` provides the real implementation.

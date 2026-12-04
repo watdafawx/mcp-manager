@@ -221,6 +221,40 @@ impl RunningDaemon {
                     .retain(|_, s| s.last_seen.elapsed() < Duration::from_secs(24 * 3600));
             }
         }));
+        // Auto re-apply takeover when a previously taken-over harness gains a new profile
+        // (e.g. T3 Code creates a fresh isolated Antigravity profile) or after a daemon update.
+        let st = state.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut last_errors: std::collections::HashMap<String, String> = Default::default();
+            loop {
+                let core = st.core.clone();
+                if let Ok((updated, errors)) =
+                    tokio::task::spawn_blocking(move || core.sync_takeovers()).await
+                {
+                    if !updated.is_empty() {
+                        st.log.info(&format!(
+                            "auto re-applied takeover for {}",
+                            updated.join(", ")
+                        ));
+                        if let Err(e) = st.pool.reload_from_disk() {
+                            st.log
+                                .warn(&format!("reload after auto takeover sync failed: {e:#}"));
+                        }
+                    }
+                    let mut next_errors = std::collections::HashMap::new();
+                    for (id, msg) in errors {
+                        if last_errors.get(&id).map(String::as_str) != Some(msg.as_str()) {
+                            st.log.warn(&format!(
+                                "auto re-apply takeover for {id} failed: {msg}"
+                            ));
+                        }
+                        next_errors.insert(id, msg);
+                    }
+                    last_errors = next_errors;
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        }));
         if let Some(u) = update {
             tasks.push(tokio::spawn(u.run()));
         }
