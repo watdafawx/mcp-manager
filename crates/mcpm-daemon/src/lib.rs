@@ -18,6 +18,7 @@ pub mod logging;
 pub mod mask;
 pub mod mcp;
 pub mod pool;
+pub mod promote;
 pub mod rpc;
 pub mod server;
 pub mod storage;

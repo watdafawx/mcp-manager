@@ -188,6 +188,7 @@ impl RunningDaemon {
             port,
             started_ms,
             sessions: Mutex::new(Default::default()),
+            session_changed: tokio::sync::broadcast::channel(64).0,
             shutdown_requested,
             update: update.clone(),
             stop,

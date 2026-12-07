@@ -16,11 +16,12 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::coreops::CoreOps;
 use crate::logging::Logger;
 use crate::pool::Pool;
+use crate::promote::Promoted;
 use crate::{api, mcp};
 
 /// Response body: a single buffer, or a channel for SSE.
@@ -70,6 +71,8 @@ pub struct SessionInfo {
     pub harness: Option<String>,
     pub client_name: Option<String>,
     pub last_seen: Instant,
+    /// Tools this session found through `mcpm_list_tools`.
+    pub promoted: Promoted,
 }
 
 impl SessionInfo {
@@ -78,6 +81,7 @@ impl SessionInfo {
             harness,
             client_name,
             last_seen: Instant::now(),
+            promoted: Promoted::default(),
         }
     }
     pub fn touch(&mut self) {
@@ -94,6 +98,8 @@ pub struct AppState {
     pub port: u16,
     pub started_ms: u64,
     pub sessions: Mutex<HashMap<String, SessionInfo>>,
+    /// Id of a session whose own tool list changed (a promotion); its SSE stream tells it.
+    pub session_changed: broadcast::Sender<String>,
     /// Set by `POST /api/shutdown`; the daemon main loop waits on it.
     pub shutdown_requested: Arc<Notify>,
     /// Self-update (None in tests and when switched off).

@@ -216,6 +216,31 @@ fn belongs_to(key: &str, server_id: &str) -> bool {
             .is_some_and(|r| r.starts_with("::"))
 }
 
+fn find_tool<'a>(tools: &'a [Value], name: &str) -> Option<&'a Value> {
+    tools
+        .iter()
+        .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+}
+
+/// A child tool as exposed directly: `<server>__<tool>`.
+fn direct_tool(server: &str, tool: &str, meta: Option<&Value>) -> PinnedTool {
+    let desc = meta
+        .and_then(|t| t.get("description"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Tool {tool} on {server}"));
+    PinnedTool {
+        name: format!("{server}__{tool}"),
+        description: format!("[{server}] {desc}"),
+        input_schema: meta
+            .and_then(|t| t.get("inputSchema"))
+            .cloned()
+            .unwrap_or_else(|| json!({ "type": "object", "additionalProperties": true })),
+        server: server.to_string(),
+        tool: tool.to_string(),
+    }
+}
+
 /// Validates and normalizes a server config (port of `normalizeServerConfig`).
 pub fn normalize_server(mut cfg: ServerConfig) -> Result<ServerConfig> {
     cfg.id = cfg.id.trim().to_string();
@@ -928,30 +953,51 @@ impl Pool {
                 s.pinned_tools.clone()
             };
             for tool in &names {
-                let m = known.as_ref().and_then(|k| {
-                    k.iter()
-                        .find(|t| t.get("name").and_then(Value::as_str) == Some(tool))
-                });
-                let desc = m
-                    .and_then(|t| t.get("description"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("Pinned tool {tool} on {}", s.id));
-                out.push(PinnedTool {
-                    name: format!("{}__{}", s.id, tool),
-                    description: format!("[{}] {desc}", s.id),
-                    input_schema: m
-                        .and_then(|t| t.get("inputSchema"))
-                        .cloned()
-                        .unwrap_or_else(
-                            || json!({ "type": "object", "additionalProperties": true }),
-                        ),
-                    server: s.id.clone(),
-                    tool: tool.clone(),
-                });
+                let meta = known.as_ref().and_then(|k| find_tool(k, tool));
+                out.push(direct_tool(&s.id, tool, meta));
             }
         }
         out
+    }
+
+    /// Definitions of a session's promoted `(server, tool)` pairs, from what is already known
+    /// (starts nothing). Skips servers not exposed to `harness`, tools that are gone and tools
+    /// already pinned.
+    pub fn promoted_tools(
+        &self,
+        promoted: &[(String, String)],
+        harness: Option<&str>,
+        session: Option<&str>,
+    ) -> Vec<PinnedTool> {
+        promoted
+            .iter()
+            .filter_map(|(server, tool)| {
+                let cfg = self.server(server)?;
+                if !cfg.is_exposed_to(harness) || cfg.pins(tool) {
+                    return None;
+                }
+                let known = self
+                    .cached_tools(&cfg, session)
+                    .or_else(|| self.inner.tool_cache.get(&cfg).map(Arc::new))?;
+                Some(direct_tool(&cfg.id, tool, Some(find_tool(&known, tool)?)))
+            })
+            .collect()
+    }
+
+    /// Enabled servers exposed to `harness` with their last known tool count, if any.
+    pub fn server_directory(&self, harness: Option<&str>) -> Vec<(String, Option<usize>)> {
+        self.config()
+            .servers
+            .iter()
+            .filter(|s| s.is_exposed_to(harness))
+            .map(|s| {
+                let count = self
+                    .cached_tools(s, None)
+                    .map(|t| t.len())
+                    .or_else(|| self.inner.tool_cache.get(s).map(|t| t.len()));
+                (s.id.clone(), count)
+            })
+            .collect()
     }
 
     fn cached_tools(&self, cfg: &ServerConfig, session: Option<&str>) -> Option<Arc<Vec<Value>>> {

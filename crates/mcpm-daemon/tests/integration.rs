@@ -1308,3 +1308,161 @@ async fn idle_servers_unload_and_pinned_tools_list_from_cache() {
     assert_eq!(pool.running_instances(), 2);
     rig.stop().await;
 }
+
+/// Opens a session's SSE stream and waits for its greeting.
+async fn open_stream(rig: &Rig, sid: &str) -> reqwest::Response {
+    let mut stream = rig
+        .http
+        .get(format!("{}/mcp/claude", rig.base))
+        .header("mcp-session-id", sid)
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .unwrap();
+    assert!(read_until(&mut stream, ": mcpm").await);
+    stream
+}
+
+async fn gets_list_changed(stream: &mut reqwest::Response, within: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    while let Ok(Ok(Some(chunk))) = tokio::time::timeout_at(deadline, stream.chunk()).await {
+        if String::from_utf8_lossy(&chunk).contains("notifications/tools/list_changed") {
+            return true;
+        }
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listed_tools_are_promoted_into_that_session_only() {
+    let rig = Rig::start().await;
+    rig.daemon()
+        .pool()
+        .add_server(fake("my_docs", InstanceMode::Shared))
+        .unwrap();
+    let path = "/mcp/claude";
+    let a = rig.init(path).await;
+    let b = rig.init(path).await;
+    assert_eq!(rig.tools_list(path, &a).await.len(), 5, "meta-tools only");
+    assert!(is_error(
+        &rig.tool(path, &a, "my_docs__echo", json!({ "text": "x" }))
+            .await
+    ));
+    let mut stream_a = open_stream(&rig, &a).await;
+    let mut stream_b = open_stream(&rig, &b).await;
+
+    let listing = payload(
+        &rig.tool(
+            path,
+            &a,
+            "mcpm_list_tools",
+            json!({ "server": "my_docs", "query": "echo" }),
+        )
+        .await,
+    );
+    assert_eq!(listing["promoted"], json!(["my_docs__echo"]));
+    assert!(listing["tools"][0]["inputSchema"].is_object());
+    assert!(
+        gets_list_changed(&mut stream_a, Duration::from_secs(10)).await,
+        "promoting session is told"
+    );
+    assert!(
+        !gets_list_changed(&mut stream_b, Duration::from_millis(500)).await,
+        "other sessions are not"
+    );
+
+    let tools = rig.tools_list(path, &a).await;
+    assert_eq!(names(&tools)[5..], ["my_docs__echo"]);
+    assert!(
+        tools[5]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("[my_docs]")
+    );
+    let res = rig
+        .tool(path, &a, "my_docs__echo", json!({ "text": "direct" }))
+        .await;
+    assert_eq!(payload(&res)["echo"], "direct");
+
+    // The other session neither lists nor calls it, but keeps the mcpm_call fallback.
+    assert_eq!(rig.tools_list(path, &b).await.len(), 5);
+    assert!(is_error(
+        &rig.tool(path, &b, "my_docs__echo", json!({ "text": "x" }))
+            .await
+    ));
+    let res = rig
+        .tool(
+            path,
+            &b,
+            "mcpm_call",
+            json!({ "server": "my_docs", "tool": "echo", "arguments": { "text": "via call" } }),
+        )
+        .await;
+    assert_eq!(payload(&res)["echo"], "via call");
+
+    // A small server queried alone is promoted whole; an unfiltered listing promotes nothing.
+    rig.tool(path, &b, "mcpm_list_tools", json!({})).await;
+    assert_eq!(rig.tools_list(path, &b).await.len(), 5);
+    rig.tool(path, &b, "mcpm_list_tools", json!({ "server": "my_docs" }))
+        .await;
+    assert_eq!(rig.tools_list(path, &b).await.len(), 10);
+
+    // Disabling the server takes its promoted tools away.
+    rig.daemon().pool().set_enabled("my_docs", false).unwrap();
+    assert_eq!(rig.tools_list(path, &a).await.len(), 5);
+    assert!(is_error(
+        &rig.tool(path, &a, "my_docs__echo", json!({ "text": "x" }))
+            .await
+    ));
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initialize_instructions_list_the_harness_servers() {
+    let rig = Rig::start().await;
+    let pool = rig.daemon().pool();
+    pool.add_server(fake("warm", InstanceMode::Shared)).unwrap();
+    pool.add_server(fake("cold", InstanceMode::Shared)).unwrap();
+    let mut other = fake("codex-only", InstanceMode::Shared);
+    other.harnesses = vec!["codex".into()];
+    pool.add_server(other).unwrap();
+    let mut off = fake("off", InstanceMode::Shared);
+    off.enabled = false;
+    pool.add_server(off).unwrap();
+    pool.server_tools("warm", None).await.unwrap();
+
+    let (_, body, _) = rig
+        .rpc(
+            "/mcp/claude",
+            None,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        )
+        .await;
+    let text = body.unwrap()["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.contains("Servers: warm (5), cold."), "{text}");
+    assert!(
+        !text.contains("codex-only") && !text.contains("off ("),
+        "{text}"
+    );
+    assert_eq!(pool.running_instances(), 1, "initialize starts nothing");
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn servers_added_through_the_api_start_with_nothing_pinned() {
+    let rig = Rig::start().await;
+    let body = json!({ "id": "new", "transport": { "type": "stdio", "command": FAKE } });
+    assert_eq!(rig.api("POST", "/api/servers", Some(body)).await.0, 201);
+    assert!(
+        rig.daemon()
+            .pool()
+            .server("new")
+            .unwrap()
+            .pinned_tools
+            .is_empty()
+    );
+    rig.stop().await;
+}

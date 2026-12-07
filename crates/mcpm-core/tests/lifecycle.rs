@@ -268,3 +268,19 @@ fn antigravity_t3_profile_takeover_and_restore() {
             .contains("existing")
     );
 }
+#[test]
+fn imported_servers_start_lazy() {
+    let (_d, c) = fixture();
+    let h = harness(&c, "codex");
+    write(
+        &h.files[0].path,
+        "[mcp_servers.mine]\ncommand = 'node'\nargs = ['x.js']\n",
+    );
+    take(&c, &h);
+    let servers = store::load(&c.state_dir).unwrap().servers;
+    assert_eq!(servers.len(), 1);
+    assert!(
+        servers[0].pinned_tools.is_empty(),
+        "nothing pinned on import"
+    );
+}

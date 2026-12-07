@@ -1,5 +1,6 @@
 //! The MCP endpoint harnesses connect to (`/mcp` and `/mcp/<harness>`): Streamable HTTP,
-//! JSON responses, one optional SSE stream per session for `list_changed`.
+//! JSON responses, one optional SSE stream per session for `list_changed`. Tools a session finds
+//! with `mcpm_list_tools` are promoted into its own `tools/list` (see `promote`).
 //! Port of `relay-http.cjs` with the tools renamed `mcpm_*`.
 
 use std::sync::Arc;
@@ -12,13 +13,16 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::pool::ListToolsOpts;
+use crate::pool::{ListToolsOpts, ToolListing};
+use crate::promote;
 use crate::rpc::{self, TOOLS_LIST_CHANGED};
 use crate::server::{AppState, Body, SessionInfo, json_response, status_response};
 use crate::timeutil;
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const SSE_KEEPALIVE: Duration = Duration::from_secs(25);
+/// Servers named in `initialize.instructions`; the rest are only counted.
+const DIRECTORY_MAX: usize = 40;
 pub const SESSION_HEADER: &str = "mcp-session-id";
 pub const HARNESS_HEADER: &str = "x-mcpm-harness";
 
@@ -31,45 +35,72 @@ pub const META_TOOLS: [&str; 5] = [
 ];
 
 pub fn meta_tool_defs() -> Vec<Value> {
+    let server = json!({ "type": "string", "description": "Server id." });
+    let only_server = json!({
+        "type": "object", "properties": { "server": server },
+        "required": ["server"], "additionalProperties": false
+    });
     vec![
         json!({
             "name": "mcpm_list_servers",
-            "description": "List all MCP servers managed by MCP Manager that are exposed to this client, including whether each is enabled, running, idle or errored, and whether it is shared or session-isolated.",
+            "description": "List managed MCP servers with status and tool count.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }),
         json!({
             "name": "mcpm_list_tools",
-            "description": "List available tools and their JSON schemas from one MCP server (recommended) or all enabled servers. Use `query` to filter by name/description.",
+            "description": "Find tools and their schemas. Matches become callable as <server>__<tool>.",
             "inputSchema": { "type": "object", "properties": {
-                "server": { "type": "string", "description": "Server id from mcpm_list_servers. Omit to query all enabled servers." },
-                "query": { "type": "string", "description": "Optional case-insensitive substring filter." }
+                "server": { "type": "string", "description": "Server id; omit for all." },
+                "query": { "type": "string", "description": "Case-insensitive substring of name or description." }
             }, "additionalProperties": false }
         }),
         json!({
             "name": "mcpm_call",
-            "description": "Invoke a tool on any active MCP server through MCP Manager. Works for servers added or enabled mid-session.",
+            "description": "Call any server's tool. Use when <server>__<tool> is not in your tool list.",
             "inputSchema": { "type": "object", "properties": {
-                "server": { "type": "string", "description": "Server id from mcpm_list_servers." },
-                "tool": { "type": "string", "description": "Tool name from mcpm_list_tools." },
-                "arguments": { "type": "object", "description": "JSON arguments for the tool.", "additionalProperties": true },
-                "sessionKey": { "type": "string", "description": "Optional explicit session key for session-mode servers (defaults to the caller's MCP session id)." }
+                "server": server,
+                "tool": { "type": "string", "description": "Tool name." },
+                "arguments": { "type": "object", "additionalProperties": true },
+                "sessionKey": { "type": "string", "description": "Instance key for session-mode servers (default: this session)." }
             }, "required": ["server", "tool"], "additionalProperties": false }
         }),
         json!({
             "name": "mcpm_start_server",
-            "description": "Start an MCP server now (servers also start by themselves on first use, and stop after a while unused). Returns its tool names. Use it to warm up a slow server before calling it.",
-            "inputSchema": { "type": "object", "properties": {
-                "server": { "type": "string", "description": "Server id from mcpm_list_servers." }
-            }, "required": ["server"], "additionalProperties": false }
+            "description": "Warm up a slow server (servers also start on first use). Returns tool names.",
+            "inputSchema": only_server
         }),
         json!({
             "name": "mcpm_reload_server",
-            "description": "Restart and reconnect a child MCP server if it crashed or its tools changed.",
-            "inputSchema": { "type": "object", "properties": {
-                "server": { "type": "string", "description": "Server id to restart." }
-            }, "required": ["server"], "additionalProperties": false }
+            "description": "Restart a server that crashed or changed its tools.",
+            "inputSchema": only_server
         }),
     ]
+}
+
+/// `initialize.instructions`: how to reach tools, plus which servers exist so the client need not
+/// ask first. Counts come from the last known tool lists; nothing is started.
+pub fn instructions(servers: &[(String, Option<usize>)]) -> String {
+    let mut directory: Vec<String> = servers
+        .iter()
+        .take(DIRECTORY_MAX)
+        .map(|(id, count)| match count {
+            Some(n) => format!("{id} ({n})"),
+            None => id.clone(),
+        })
+        .collect();
+    if servers.len() > DIRECTORY_MAX {
+        directory.push(format!("+{} more", servers.len() - DIRECTORY_MAX));
+    }
+    let directory = if directory.is_empty() {
+        "none enabled".to_string()
+    } else {
+        directory.join(", ")
+    };
+    format!(
+        "MCP Manager proxies your MCP servers. Servers: {directory}. \
+         Find tools with mcpm_list_tools {{server?, query?}}; matches become callable as \
+         <server>__<tool>. If they do not appear, use mcpm_call {{server, tool, arguments}}."
+    )
 }
 
 /// Picks a harness id from the MCP client name reported at initialize (fallback for plain `/mcp`).
@@ -265,7 +296,7 @@ async fn dispatch(st: &Arc<AppState>, msg: &Value, ctx: &Ctx) -> Option<Value> {
                     "protocolVersion": ver,
                     "capabilities": { "tools": { "listChanged": true } },
                     "serverInfo": { "name": "mcpm", "version": crate::VERSION },
-                    "instructions": "MCP Manager proxies your MCP servers. Call mcpm_list_servers, then mcpm_list_tools {server}, then mcpm_call {server, tool, arguments}.",
+                    "instructions": instructions(&st.pool.server_directory(Some(&ctx.harness))),
                 }),
             )
         }
@@ -275,13 +306,80 @@ async fn dispatch(st: &Arc<AppState>, msg: &Value, ctx: &Ctx) -> Option<Value> {
                 .pool
                 .pinned_tools(Some(&ctx.harness), ctx.session.as_deref())
                 .await;
+            let promoted = st.pool.promoted_tools(
+                &session_promoted(st, ctx),
+                Some(&ctx.harness),
+                ctx.session.as_deref(),
+            );
             let mut tools = meta_tool_defs();
-            tools.extend(pinned.into_iter().map(|p| json!({ "name": p.name, "description": p.description, "inputSchema": p.input_schema })));
+            tools.extend(pinned.into_iter().chain(promoted).map(|p| json!({ "name": p.name, "description": p.description, "inputSchema": p.input_schema })));
             rpc::ok(id, json!({ "tools": tools }))
         }
         "tools/call" => rpc::ok(id, tool_call(st, &params, ctx).await),
         _ => rpc::err(id, -32601, format!("Method not found: {method}")),
     })
+}
+
+fn session_promoted(st: &AppState, ctx: &Ctx) -> Vec<(String, String)> {
+    let Some(id) = &ctx.session else {
+        return Vec::new();
+    };
+    let sessions = st.sessions.lock().unwrap();
+    sessions
+        .get(id)
+        .map(|i| i.promoted.list())
+        .unwrap_or_default()
+}
+
+/// Promotes the matches of a listing into the caller's session and tells that session when its
+/// tool list changed. Returns the direct names now available for those matches.
+fn promote_matches(
+    st: &AppState,
+    ctx: &Ctx,
+    server: Option<&str>,
+    query: Option<&str>,
+    listing: &ToolListing,
+) -> Vec<String> {
+    let Some(id) = &ctx.session else {
+        return Vec::new();
+    };
+    let matches = listing
+        .tools
+        .iter()
+        .filter_map(|t| {
+            let server = t.get("server")?.as_str()?;
+            let tool = t.get("name")?.as_str()?;
+            // Pinned tools are listed anyway and must not take up promotion slots.
+            let cfg = st.pool.server(server)?;
+            (cfg.is_exposed_to(Some(&ctx.harness)) && !cfg.pins(tool))
+                .then(|| (server.to_string(), tool.to_string()))
+        })
+        .collect();
+    let picked = promote::select(server, query, matches);
+    if picked.is_empty() {
+        return Vec::new();
+    }
+    let changed = st
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(id)
+        .is_some_and(|i| i.promoted.promote(&picked));
+    if changed {
+        let _ = st.session_changed.send(id.clone());
+    }
+    picked.iter().map(|(s, t)| format!("{s}__{t}")).collect()
+}
+
+/// True when `<server>__<tool>` was promoted into the caller's session (and counts as a use).
+fn use_promoted(st: &AppState, ctx: &Ctx, server: &str, tool: &str) -> bool {
+    let Some(id) = &ctx.session else {
+        return false;
+    };
+    let mut sessions = st.sessions.lock().unwrap();
+    sessions
+        .get_mut(id)
+        .is_some_and(|i| i.promoted.touch(server, tool))
 }
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {
@@ -313,13 +411,18 @@ async fn tool_call(st: &Arc<AppState>, params: &Value, ctx: &Ctx) -> Value {
                 .map(str::to_string);
             let listing = pool
                 .list_tools(ListToolsOpts {
-                    server,
-                    query,
+                    server: server.clone(),
+                    query: query.clone(),
                     session: session.map(str::to_string),
                     harness: harness.map(str::to_string),
                 })
                 .await;
-            rpc::text_result(&serde_json::to_value(listing).unwrap_or_default(), false)
+            let direct = promote_matches(st, ctx, server.as_deref(), query.as_deref(), &listing);
+            let mut value = serde_json::to_value(listing).unwrap_or_default();
+            if !direct.is_empty() {
+                value["promoted"] = json!(direct);
+            }
+            rpc::text_result(&value, false)
         }
         "mcpm_call" => {
             let (server, tool) = (str_arg(&args, "server"), str_arg(&args, "tool"));
@@ -356,12 +459,13 @@ async fn tool_call(st: &Arc<AppState>, params: &Value, ctx: &Ctx) -> Value {
             }
         }
         other => {
-            // Pinned tool `<server>__<tool>` (server ids may contain `_`, so try every split).
+            // Pinned or promoted `<server>__<tool>` (server ids may contain `_`, so try every
+            // split).
             for (i, _) in other.match_indices("__") {
                 let (server, tool) = (&other[..i], &other[i + 2..]);
                 if let Some(cfg) = pool.server(server)
                     && cfg.is_exposed_to(harness)
-                    && cfg.pins(tool)
+                    && (cfg.pins(tool) || use_promoted(st, ctx, server, tool))
                 {
                     return match pool.call_tool(server, tool, args, session, harness).await {
                         Ok(v) => v,
@@ -385,6 +489,7 @@ fn get_stream(
     if session_id.is_none() {
         return status_response(StatusCode::BAD_REQUEST, "Mcp-Session-Id header required");
     }
+    let own_id = session_id.clone().unwrap_or_default();
     if let Some(id) = &session_id {
         let mut sessions = st.sessions.lock().unwrap();
         sessions
@@ -394,6 +499,7 @@ fn get_stream(
     }
     let (tx, rx) = mpsc::channel::<Bytes>(16);
     let mut events = st.pool.subscribe();
+    let mut own = st.session_changed.subscribe();
     let mut stop = st.stop.subscribe();
     tokio::spawn(async move {
         if tx.send(Bytes::from_static(b": mcpm\n\n")).await.is_err() {
@@ -406,6 +512,11 @@ fn get_stream(
             let chunk = tokio::select! {
                 ev = events.recv() => match ev {
                     Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => Bytes::from(note.clone()),
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                ev = own.recv() => match ev {
+                    Ok(id) if id != own_id => continue,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => Bytes::from(note.clone()),
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 _ = tick.tick() => Bytes::from_static(b": keep-alive\n\n"),
