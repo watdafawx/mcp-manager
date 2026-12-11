@@ -318,6 +318,31 @@ async fn lists_servers_tools_and_calls() {
     rig.stop().await;
 }
 
+/// On Windows each running stdio server keeps blocking threads busy reading its output, so a
+/// capped blocking pool leaves later servers unable to be written to. Needs the daemon's own
+/// runtime, not the test one.
+#[test]
+fn many_stdio_servers_run_at_once() {
+    let rt = mcpm_daemon::runtime().unwrap();
+    rt.block_on(async {
+        let rig = Rig::start().await;
+        let ids = ["a", "b", "c", "d", "e", "f"];
+        for id in ids {
+            let mut cfg = fake(id, InstanceMode::Shared);
+            cfg.start_timeout_secs = Some(10);
+            rig.daemon().pool().add_server(cfg).unwrap();
+        }
+        let sid = rig.init("/mcp/claude").await;
+        for id in ids {
+            let args = json!({ "server": id, "tool": "echo", "arguments": { "text": "hi" } });
+            let res = rig.tool("/mcp/claude", &sid, "mcpm_call", args).await;
+            assert!(!is_error(&res), "server {id}: {res}");
+        }
+        rig.stop().await;
+    });
+    rt.shutdown_timeout(Duration::from_secs(2));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pinned_tools_are_exposed_and_callable() {
     let rig = Rig::start().await;

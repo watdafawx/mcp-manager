@@ -425,13 +425,18 @@ pub async fn run(mut opts: DaemonOptions) -> Result<()> {
     }
 }
 
-/// `mcpm daemon`: 2 tokio worker threads, runs until `/api/shutdown` or Ctrl-C.
-pub fn run_blocking(opts: DaemonOptions) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
+/// The daemon's tokio runtime: 2 worker threads. The blocking pool keeps its default size:
+/// on Windows every running stdio server holds blocking threads while its output is read.
+pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(4)
         .enable_all()
-        .build()?;
+        .build()
+}
+
+/// `mcpm daemon`: runs until `/api/shutdown` or Ctrl-C.
+pub fn run_blocking(opts: DaemonOptions) -> Result<()> {
+    let rt = runtime()?;
     let r = rt.block_on(run(opts));
     // A download or update check still running must not hold the process open.
     rt.shutdown_timeout(Duration::from_secs(2));

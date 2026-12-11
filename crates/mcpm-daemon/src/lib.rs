@@ -31,6 +31,7 @@ pub use core_impl::RealCoreOps;
 pub use coreops::{CoreOps, OpError, StubCoreOps};
 pub use daemon::{
     AutostartCtl, DaemonOptions, RunningDaemon, Started, TrayOptions, UpdateOptions, run_blocking,
+    runtime,
 };
 pub use pool::{Pool, PoolOptions};
 
