@@ -1250,6 +1250,36 @@ async fn failed_starts_back_off_then_stop_until_restarted() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_starting_server_reports_its_output() {
+    let rig = Rig::start_with(|_| {}).await;
+    let pool = rig.daemon().pool();
+    let mut cfg = fake("slow", InstanceMode::Shared);
+    if let Transport::Stdio { env, .. } = &mut cfg.transport {
+        env.insert("FAKE_STARTUP_MS".into(), "1500".into());
+    }
+    pool.add_server(cfg).unwrap();
+    let starter = pool.clone();
+    let start = tokio::spawn(async move { starter.server_tools("slow", None).await });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = pool.list_servers(None).remove(0);
+        if row["status"] == "starting" && row["progress"] == "Downloading fake-package" {
+            assert!(row["startingSecs"].is_u64(), "{row}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{row}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    start.await.unwrap().unwrap();
+    let row = pool.list_servers(None).remove(0);
+    assert_eq!(row["status"], "running");
+    assert!(row.get("progress").is_none(), "{row}");
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_servers_unload_and_pinned_tools_list_from_cache() {
     let rig = Rig::start_with(|o| o.pool.shared_idle_ttl = Duration::from_millis(200)).await;
     let pool = rig.daemon().pool();

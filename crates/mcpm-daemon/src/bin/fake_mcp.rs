@@ -2,7 +2,8 @@
 //!
 //! Tools: `echo {text}` (returns server name, pid, text), `pid`, `crash` (exits without answering),
 //! `grow` (adds tool `extra` and sends `notifications/tools/list_changed`), `env {name}`.
-//! Env: `FAKE_NAME` (default "fake"), `FAKE_STARTUP_MS` (delay before answering `initialize`).
+//! Env: `FAKE_NAME` (default "fake"), `FAKE_STARTUP_MS` (delay before answering `initialize`,
+//! announced on stderr).
 
 use std::io::{BufRead, Write};
 
@@ -48,6 +49,7 @@ fn main() {
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
                 {
+                    eprintln!("Downloading fake-package");
                     std::thread::sleep(std::time::Duration::from_millis(ms));
                 }
                 send(&json!({ "jsonrpc": "2.0", "id": id, "result": {

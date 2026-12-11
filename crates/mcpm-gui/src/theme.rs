@@ -61,7 +61,7 @@ impl Palette {
         match s {
             RunState::Running => self.ok,
             RunState::Error | RunState::Failed => self.err,
-            RunState::Idle => self.warn,
+            RunState::Idle | RunState::Starting => self.warn,
             RunState::Disabled | RunState::Stopped => self.idle,
         }
     }

@@ -111,6 +111,14 @@ struct InstState {
     failures: u32,
     /// No new start attempt before this.
     retry_at: Option<Instant>,
+    /// Set while a start is in progress.
+    starting: Option<Starting>,
+}
+
+struct Starting {
+    since: Instant,
+    /// Latest line the child wrote to stderr, secrets masked.
+    output: Option<String>,
 }
 
 struct Instance {
@@ -133,6 +141,7 @@ impl Instance {
                 error: None,
                 failures: 0,
                 retry_at: None,
+                starting: None,
             }),
         }
     }
@@ -649,14 +658,21 @@ impl Pool {
             s.generation += 1;
             s.error = None;
             s.client = None;
+            s.starting = Some(Starting {
+                since: Instant::now(),
+                output: None,
+            });
             s.generation
         };
+        let secrets = mask::secrets(&cfg);
+        let hide = secrets.clone();
         let weak = Arc::downgrade(inst);
         let events = self.inner.events.clone();
         let log = self.inner.log.clone();
         let sid = cfg.id.clone();
         let w1 = weak.clone();
-        let w2 = weak;
+        let w2 = weak.clone();
+        let w3 = weak;
         let cb = Callbacks {
             on_exit: Arc::new(move |msg| {
                 if let Some(i) = w1.upgrade() {
@@ -678,8 +694,18 @@ impl Pool {
                     }
                 }
             }),
+            on_output: Arc::new(move |line| {
+                if let Some(i) = w3.upgrade() {
+                    let mut s = i.state.lock().unwrap();
+                    if s.generation == generation
+                        && let Some(starting) = s.starting.as_mut()
+                    {
+                        let line = mask::mask_text(&line, &hide);
+                        starting.output = Some(line.chars().take(200).collect());
+                    }
+                }
+            }),
         };
-        let secrets = mask::secrets(&cfg);
         let started = Instant::now();
         let per_request = crate::client::start_timeout(&cfg);
         // A custom start timeout also stretches the overall budget (initialize + tools/list).
@@ -709,6 +735,7 @@ impl Pool {
                     client.close();
                     bail!("MCP server \"{}\" was changed while starting", cfg.id);
                 }
+                s.starting = None;
                 s.client = Some(client.clone());
                 s.tools = Some(Arc::new(tools));
                 s.failures = 0;
@@ -730,6 +757,7 @@ impl Pool {
                 let mut s = inst.state.lock().unwrap();
                 let mut next = String::new();
                 if s.generation == generation {
+                    s.starting = None;
                     s.error = Some(msg.clone());
                     s.failures += 1;
                     if s.failures >= self.inner.opts.max_start_failures {
@@ -789,12 +817,19 @@ impl Pool {
                 let mut status = if s.enabled { "idle" } else { "disabled" };
                 let mut tool_count = 0;
                 let mut last_error: Option<String> = None;
+                // (seconds so far, latest output) of the longest-running start.
+                let mut starting: Option<(u64, Option<String>)> = None;
                 for (k, i) in inst.iter().filter(|(k, _)| belongs_to(k, &s.id)) {
                     let _ = k;
                     let st = i.state.lock().unwrap();
                     if st.client.as_ref().is_some_and(|c| c.is_alive()) {
                         active += 1;
                         status = "running";
+                    } else if let Some(now) = &st.starting {
+                        let secs = now.since.elapsed().as_secs();
+                        if starting.as_ref().is_none_or(|(s, _)| secs > *s) {
+                            starting = Some((secs, now.output.clone()));
+                        }
                     } else if let Some(e) = &st.error {
                         last_error = Some(e.clone());
                         if st.failures >= self.inner.opts.max_start_failures {
@@ -812,10 +847,18 @@ impl Pool {
                 if tool_count == 0 {
                     tool_count = self.inner.tool_cache.get(s).map_or(0, |t| t.len());
                 }
+                let starting = starting.filter(|_| status != "running");
+                if starting.is_some() {
+                    status = "starting";
+                }
                 let mut v = serde_json::to_value(mask::mask_config(s)).unwrap_or(Value::Null);
                 v["status"] = json!(status);
                 v["toolCount"] = json!(tool_count);
                 v["activeSessions"] = json!(active);
+                if let Some((secs, output)) = starting {
+                    v["startingSecs"] = json!(secs);
+                    v["progress"] = json!(output);
+                }
                 v["lastError"] = json!(last_error.map(|e| mask::mask_text(&e, &mask::secrets(s))));
                 v
             })

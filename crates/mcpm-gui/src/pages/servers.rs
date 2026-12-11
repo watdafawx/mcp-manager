@@ -181,7 +181,7 @@ fn server_row(
 ) {
     let cfg = &row.cfg;
     ui.horizontal(|ui| {
-        let dot = theme::dot(ui, pal.run_state(row.state));
+        let dot = state_icon(ui, pal, row.state);
         match &row.last_error {
             Some(e) if matches!(row.state, RunState::Error | RunState::Failed) => {
                 dot.on_hover_text(e)
@@ -221,6 +221,7 @@ fn server_row(
                 jobs.push(Job::Restart(cfg.id.clone()));
             }
             let tools = match row.state {
+                RunState::Starting => format!("starting… {}s", row.starting_secs),
                 RunState::Running => format!("{} tools", row.tool_count),
                 _ if row.tool_count > 0 => format!("{} tools", row.tool_count),
                 _ => row.state.label().to_string(),
@@ -235,6 +236,11 @@ fn server_row(
             });
         });
     });
+    if row.state == RunState::Starting {
+        let note = starting_note(row);
+        ui.add(egui::Label::new(RichText::new(&note).small().color(pal.warn)).truncate())
+            .on_hover_text(&note);
+    }
     ui.horizontal_wrapped(|ui| {
         if badges.is_empty() {
             ui.label(RichText::new("no harness detected").small().color(pal.muted));
@@ -256,6 +262,26 @@ fn server_row(
             }
         }
     });
+}
+
+/// Status dot, or a spinner while the server starts.
+fn state_icon(ui: &mut Ui, pal: &Palette, state: RunState) -> egui::Response {
+    if state == RunState::Starting {
+        ui.add(egui::Spinner::new().size(12.0).color(pal.warn))
+    } else {
+        theme::dot(ui, pal.run_state(state))
+    }
+}
+
+/// What a starting server is doing: its latest output, else why it may take a while.
+fn starting_note(row: &ServerRow) -> String {
+    match (&row.progress, &row.cfg.transport) {
+        (Some(line), _) => line.clone(),
+        (None, Transport::Stdio { .. }) => {
+            "Waiting for the server. A first run may be downloading packages.".to_string()
+        }
+        (None, Transport::Http { .. }) => "Waiting for the server to answer.".to_string(),
+    }
 }
 
 // ---------- detail: edit ----------
@@ -305,7 +331,7 @@ fn edit_pane(app: &mut App, ui: &mut Ui, pal: &Palette) {
     let mut loading_tools = false;
 
     ui.horizontal(|ui| {
-        theme::dot(ui, pal.run_state(row.state));
+        state_icon(ui, pal, row.state);
         ui.label(RichText::new(&row.cfg.name).heading());
         theme::right(ui, |ui| {
             if ui.small_button("×").on_hover_text("Close").clicked() {
@@ -326,6 +352,17 @@ fn edit_pane(app: &mut App, ui: &mut Ui, pal: &Palette) {
         .small()
         .color(pal.muted),
     );
+    if row.state == RunState::Starting {
+        ui.label(
+            RichText::new(format!(
+                "Starting for {}s: {}",
+                row.starting_secs,
+                starting_note(&row)
+            ))
+            .small()
+            .color(pal.warn),
+        );
+    }
     if let Some(e) = &row.last_error {
         ui.label(RichText::new(e).small().color(pal.err));
     }

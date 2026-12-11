@@ -37,6 +37,9 @@ pub struct Callbacks {
     pub on_exit: Arc<dyn Fn(String) + Send + Sync>,
     /// The child sent `notifications/tools/list_changed`.
     pub on_tools_changed: Arc<dyn Fn() + Send + Sync>,
+    /// The latest line a stdio child wrote to stderr (download progress while it starts).
+    /// Unmasked: it may contain secrets.
+    pub on_output: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 pub enum McpClient {
@@ -224,6 +227,7 @@ impl StdioClient {
         // stderr tail (kept for crash messages; never logged).
         if let Some(mut stderr) = stderr {
             let tail = stderr_tail.clone();
+            let on_output = cb.on_output.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
                 while let Ok(n) = stderr.read(&mut buf).await {
@@ -238,6 +242,11 @@ impl StdioClient {
                             cut += 1;
                         }
                         t.drain(..cut);
+                    }
+                    let line = last_line(&t);
+                    drop(t);
+                    if let Some(line) = line {
+                        on_output(line);
                     }
                 }
             });
@@ -415,6 +424,33 @@ fn handle_incoming(
         (Some(TOOLS_LIST_CHANGED), None) => on_tools_changed(),
         _ => {}
     }
+}
+
+/// The last complete, non-blank line of a child's output, without terminal escape codes.
+/// A line still being written is skipped, so a secret is never seen half (and left unmasked).
+fn last_line(text: &str) -> Option<String> {
+    let complete = &text[..text.rfind(['\n', '\r'])?];
+    complete
+        .rsplit(['\n', '\r'])
+        .map(|l| plain(l).trim().to_string())
+        .find(|l| !l.is_empty())
+}
+
+/// Drops ANSI escape sequences and other control characters.
+fn plain(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // `ESC [ parameters final-byte`
+            if chars.next() == Some('[') {
+                let _ = chars.find(|c| ('\x40'..='\x7e').contains(c));
+            }
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Windows resolves `npx`, `.cmd` and `.bat` shims only through PATH/PATHEXT. We resolve them
@@ -674,6 +710,21 @@ impl HttpClient {
 impl Drop for HttpClient {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::last_line;
+
+    #[test]
+    fn last_complete_line_without_escapes() {
+        assert_eq!(last_line("Downloading a"), None);
+        assert_eq!(
+            last_line("one\r\n\x1b[32mtwo\x1b[0m\r\n\r\nhalf").as_deref(),
+            Some("two")
+        );
+        assert_eq!(last_line("10%\r50%\r").as_deref(), Some("50%"));
     }
 }
 

@@ -318,6 +318,10 @@ impl Runner {
             self.send(Msg::Busy(-1));
             return;
         }
+        if matches!(job, Job::Restart(_) | Job::LoadTools(_)) {
+            self.wait_for_server(job);
+            return;
+        }
         self.send(Msg::Busy(1));
         // `Ok(Some(text))` = success toast; mutating jobs refresh everything afterwards.
         let (result, mutating) = self.run_job(job);
@@ -335,19 +339,13 @@ impl Runner {
 
     fn run_job(&mut self, job: Job) -> (Result<Option<String>, ApiError>, bool) {
         match job {
-            Job::Start => (Ok(None), false),
+            // Handled by `job` before it gets here.
+            Job::Start | Job::Restart(_) | Job::LoadTools(_) => (Ok(None), false),
             Job::Refresh => (Ok(None), true),
             Job::SetEnabled { id, on } => {
                 let verb = if on { "enable" } else { "disable" };
                 let r = self.call(|c| c.post(&format!("/api/servers/{id}/{verb}"), &json!({})));
                 (r.map(|_| None), true)
-            }
-            Job::Restart(id) => {
-                let r = self.call(|c| {
-                    c.slow()
-                        .post(&format!("/api/servers/{id}/restart"), &json!({}))
-                });
-                (r.map(|_| Some(format!("Restarted {id}"))), true)
             }
             Job::Remove(id) => {
                 let r = self.call(|c| c.delete(&format!("/api/servers/{id}")));
@@ -367,15 +365,6 @@ impl Runner {
                     format!("Added {id}")
                 };
                 (r.map(|_| Some(text)), true)
-            }
-            Job::LoadTools(id) => {
-                let r = self.call(|c| c.slow().get(&format!("/api/servers/{id}/tools")));
-                let result = match r {
-                    Ok(v) => Ok(ToolInfo::from_list(&v)),
-                    Err(e) => Err(e.message),
-                };
-                self.send(Msg::Tools { id, result });
-                (Ok(None), true)
             }
             Job::Reveal(id) => {
                 let r = self.call(|c| c.get(&format!("/api/servers/{id}?reveal=1")));
@@ -457,6 +446,53 @@ impl Runner {
                 (r.map(|_| Some(text)), true)
             }
         }
+    }
+
+    /// Restart and tool loading wait for a server to start, which can take minutes on a first
+    /// run. They get their own thread so polling goes on and the window shows the progress.
+    fn wait_for_server(&mut self, job: Job) {
+        let conn = match self.connection() {
+            Ok(c) => c.slow(),
+            Err(e) => {
+                self.send(Msg::Offline(e.message.clone()));
+                if let Job::LoadTools(id) = job {
+                    self.send(Msg::Tools {
+                        id,
+                        result: Err(e.message),
+                    });
+                }
+                return;
+            }
+        };
+        let out = self.cfg.out.clone();
+        let repaint = self.cfg.repaint.clone();
+        let send = move |m: Msg| {
+            let _ = out.send(m);
+            repaint();
+        };
+        self.send(Msg::Busy(1));
+        std::thread::spawn(move || {
+            match job {
+                Job::Restart(id) => {
+                    match conn.post(&format!("/api/servers/{id}/restart"), &json!({})) {
+                        Ok(_) => send(Msg::Toast(Level::Info, format!("Restarted {id}"))),
+                        Err(e) => send(Msg::Toast(Level::Error, e.to_string())),
+                    }
+                }
+                Job::LoadTools(id) => {
+                    let result = conn
+                        .get(&format!("/api/servers/{id}/tools"))
+                        .map(|v| ToolInfo::from_list(&v))
+                        .map_err(|e| e.message);
+                    send(Msg::Tools { id, result });
+                }
+                _ => {}
+            }
+            if let Ok(v) = conn.get("/api/servers") {
+                send(Msg::Servers(ServerRow::from_list(&v)));
+            }
+            send(Msg::Busy(-1));
+        });
     }
 
     fn check_update(&mut self) -> Result<Option<String>, ApiError> {

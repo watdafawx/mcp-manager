@@ -66,6 +66,8 @@ pub struct UpdateInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunState {
     Idle,
+    /// Being started; a first run may be downloading packages.
+    Starting,
     Running,
     Error,
     /// Failed to start several times in a row; not retried until restarted.
@@ -78,6 +80,7 @@ pub enum RunState {
 impl RunState {
     pub fn parse(s: &str) -> Self {
         match s {
+            "starting" => Self::Starting,
             "running" => Self::Running,
             "error" => Self::Error,
             "failed" => Self::Failed,
@@ -89,6 +92,7 @@ impl RunState {
     pub fn label(self) -> &'static str {
         match self {
             Self::Idle => "idle",
+            Self::Starting => "starting",
             Self::Running => "running",
             Self::Error => "error",
             Self::Failed => "failed",
@@ -106,6 +110,10 @@ pub struct ServerRow {
     pub tool_count: usize,
     pub active_sessions: usize,
     pub last_error: Option<String>,
+    /// How long the current start has taken (state `Starting`).
+    pub starting_secs: u64,
+    /// Latest line the starting server printed.
+    pub progress: Option<String>,
 }
 
 impl ServerRow {
@@ -125,6 +133,11 @@ impl ServerRow {
             active_sessions: v.get("activeSessions").and_then(Value::as_u64).unwrap_or(0) as usize,
             last_error: v
                 .get("lastError")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            starting_secs: v.get("startingSecs").and_then(Value::as_u64).unwrap_or(0),
+            progress: v
+                .get("progress")
                 .and_then(Value::as_str)
                 .map(str::to_string),
             cfg,

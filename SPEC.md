@@ -142,7 +142,7 @@ The daemon owns a notification-area icon, on its own thread with a Win32 message
 ## GUI (egui)
 
 Opens with `mcpm gui`; starts the daemon if needed; closing the window leaves the daemon running. Pages (left nav):
-- **Servers**: one row per server: name, transport, status dot (idle/running/error), tool count, per-harness badges (click toggles exposure, like skills-manager), enable switch, restart. Detail pane: edit form (command/args/env with masked values, or url/headers), mode, pinned tools picker from the live tool list, recent calls.
+- **Servers**: one row per server: name, transport, status dot (idle/running/error; a spinner while starting, with elapsed seconds and the child's latest stderr line, secrets masked, so a first-run package download is visible), tool count, per-harness badges (click toggles exposure, like skills-manager), enable switch, restart. Detail pane: edit form (command/args/env with masked values, or url/headers), mode, pinned tools picker from the live tool list, recent calls.
 - **Harnesses**: one card per detected harness: config path, state (not connected / connected alongside / taken over), MCP entries found, buttons Take over (shows dry-run diff first) / Restore.
 - **Snapshots**: list, view diff vs current file, restore, delete.
 - **Settings**: port, autostart, updates (versions, automatic toggle, Check now, Install, last check and error), open state dir, uninstall everything.
