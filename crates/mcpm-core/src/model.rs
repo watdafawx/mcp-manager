@@ -60,6 +60,28 @@ pub struct ServerConfig {
     pub idle_timeout_mins: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    /// Set when "Install locally" made `command` a locally installed program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<Install>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PackageManager {
+    Uv,
+    Npm,
+}
+
+/// A local install made by the manager, so it can be updated later.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Install {
+    pub manager: PackageManager,
+    pub package: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<String>,
+    /// The installed program. The record only counts while the server still runs it.
+    pub command: String,
 }
 
 impl ServerConfig {
@@ -71,6 +93,16 @@ impl ServerConfig {
     /// True when `tool` is exposed directly as `<id>__<tool>`.
     pub fn pins(&self, tool: &str) -> bool {
         self.pinned_tools.iter().any(|t| t == PIN_ALL || t == tool)
+    }
+
+    /// The install record, while the server still runs the installed program.
+    pub fn installed(&self) -> Option<&Install> {
+        match &self.transport {
+            Transport::Stdio { command, .. } => {
+                self.install.as_ref().filter(|i| i.command == *command)
+            }
+            Transport::Http { .. } => None,
+        }
     }
 
     pub fn is_exposed_to(&self, harness: Option<&str>) -> bool {
@@ -186,6 +218,7 @@ mod tests {
             start_timeout_secs: None,
             idle_timeout_mins: None,
             origin: None,
+            install: None,
         };
         assert!(s.pins("a") && !s.pins("b") && !s.pins_all());
         s.pinned_tools = vec![PIN_ALL.into()];
@@ -217,6 +250,7 @@ mod tests {
             start_timeout_secs: None,
             idle_timeout_mins: None,
             origin: None,
+            install: None,
         };
         assert!(s.is_exposed_to(Some("codex")));
         s.harnesses = vec!["claude".into()];

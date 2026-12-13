@@ -185,8 +185,12 @@ impl Conn {
     }
 
     pub fn slow(&self) -> Self {
+        self.with_timeout(SLOW_TIMEOUT)
+    }
+
+    pub fn with_timeout(&self, timeout: Duration) -> Self {
         Self {
-            timeout: SLOW_TIMEOUT,
+            timeout,
             ..self.clone()
         }
     }

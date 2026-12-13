@@ -30,6 +30,7 @@ fn fake(id: &str, mode: InstanceMode) -> ServerConfig {
         start_timeout_secs: None,
         idle_timeout_mins: None,
         origin: None,
+        install: None,
     }
 }
 
@@ -929,6 +930,7 @@ async fn http_transport_child_is_proxied() {
             start_timeout_secs: None,
             idle_timeout_mins: None,
             origin: None,
+            install: None,
         })
         .unwrap();
     let sid = outer.init("/mcp/claude").await;
@@ -1217,6 +1219,7 @@ async fn failed_starts_back_off_then_stop_until_restarted() {
     // 1st failure: a real attempt that hits the 1 s start timeout.
     let (e, took) = attempt().await;
     assert!(e.contains("timed out after 1000ms"), "{e}");
+    assert!(e.contains("Last output:\nDownloading fake-package"), "{e}");
     assert!(took >= Duration::from_millis(900), "{took:?}");
     // Inside the backoff: refused at once, nothing spawned.
     let (e, took) = attempt().await;
@@ -1519,5 +1522,89 @@ async fn servers_added_through_the_api_start_with_nothing_pinned() {
             .pinned_tools
             .is_empty()
     );
+    rig.stop().await;
+}
+
+/// "Install locally" against a stand-in `uv.cmd` that "installs" into a folder holding the fake
+/// server. Nothing real is installed.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn install_locally_rewrites_updates_and_rolls_back() {
+    let rig = Rig::start().await;
+    let dir = rig.home.join("fake-uv");
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        dir.join("uv.cmd"),
+        "@echo off\r\nif \"%1 %2 %3\"==\"tool dir --bin\" (echo %~dp0bin& exit /b 0)\r\necho %*>>\"%~dp0uv.log\"\r\n",
+    )
+    .unwrap();
+    std::fs::copy(FAKE, bin.join("fakesrv.exe")).unwrap();
+    std::fs::write(bin.join("broken.exe"), "not a program").unwrap();
+
+    let uvx = dir.join("uvx.cmd").to_string_lossy().into_owned();
+    let server = |id: &str, package: &str| {
+        let mut cfg = fake(id, InstanceMode::Shared);
+        if let Transport::Stdio {
+            command, args, env, ..
+        } = &mut cfg.transport
+        {
+            *command = uvx.clone();
+            *args = vec![package.into(), "--flag".into()];
+            // The update finds `uv` on PATH: this one, never the real one.
+            env.insert("PATH".into(), dir.to_string_lossy().into_owned());
+        }
+        cfg
+    };
+    let pool = rig.daemon().pool();
+    pool.add_server(server("ok", "fakesrv")).unwrap();
+    pool.add_server(server("bad", "broken")).unwrap();
+    pool.add_server(server("gone", "missing")).unwrap();
+
+    let (st, v) = rig.api("POST", "/api/servers/ok/install", None).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["updated"], false);
+    let cfg = pool.server("ok").unwrap();
+    let Transport::Stdio { command, args, .. } = &cfg.transport else {
+        panic!("not stdio")
+    };
+    assert!(command.ends_with("fakesrv.exe"), "{command}");
+    assert_eq!(args, &["--flag"]);
+    assert_eq!(cfg.installed().unwrap().package, "fakesrv");
+    assert_eq!(pool.list_servers(None)[0]["status"], "running");
+    assert_eq!(pool.list_servers(None)[0]["installing"], false);
+
+    let (st, v) = rig.api("POST", "/api/servers/ok/install", None).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["updated"], true);
+    let log = std::fs::read_to_string(dir.join("uv.log")).unwrap();
+    assert!(log.contains("tool install fakesrv"), "{log}");
+    assert!(log.contains("tool install --upgrade fakesrv"), "{log}");
+
+    // A program that cannot start: the old command comes back.
+    let (st, v) = rig.api("POST", "/api/servers/bad/install", None).await;
+    assert_eq!(st, 502, "{v}");
+    assert!(v.to_string().contains("old command is back"), "{v}");
+    assert_eq!(pool.server("bad").unwrap(), server("bad", "broken"));
+
+    // No program after installing: nothing changes.
+    let (st, v) = rig.api("POST", "/api/servers/gone/install", None).await;
+    assert_eq!(st, 502, "{v}");
+    assert!(v.to_string().contains("does not exist"), "{v}");
+    assert_eq!(pool.server("gone").unwrap(), server("gone", "missing"));
+
+    pool.set_enabled("gone", false).unwrap();
+    let (_, v) = rig.api("POST", "/api/servers/gone/install", None).await;
+    assert!(v.to_string().contains("Enable the server first"), "{v}");
+
+    // Saving keeps the record until the command is edited.
+    let (_, mut shown) = rig.api("GET", "/api/servers/ok", None).await;
+    let (st, v) = rig.api("PUT", "/api/servers/ok", Some(shown.clone())).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(pool.server("ok").unwrap().install.is_some());
+    shown["transport"]["command"] = json!("something-else");
+    rig.api("PUT", "/api/servers/ok", Some(shown)).await;
+    assert_eq!(pool.server("ok").unwrap().install, None);
+
     rig.stop().await;
 }

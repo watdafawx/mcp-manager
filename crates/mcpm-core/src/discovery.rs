@@ -214,6 +214,7 @@ pub(crate) fn server(
             scope,
             snapshot: None,
         }),
+        install: None,
     })
 }
 /// Discovers global and read-only Claude project entries from explicit registry files.
@@ -271,6 +272,7 @@ mod tests {
             start_timeout_secs: None,
             idle_timeout_mins: None,
             origin: None,
+            install: None,
         }
     }
     #[test]

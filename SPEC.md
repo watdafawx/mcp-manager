@@ -135,6 +135,18 @@ The daemon owns a notification-area icon, on its own thread with a Win32 message
 - Development builds (exe under a cargo `target\debug|release` folder, or `MCPM_NO_UPDATE` set) never self-update. Hidden `MCPM_UPDATE_URL` replaces the GitHub API base for tests (docs/release.md).
 - Control API: `GET /api/update` (state: current, latest, available, phase, notes, lastCheck, lastError, autoUpdate, waitingForIdle) · `PUT /api/update {autoUpdate}` · `POST /api/update/check` · `POST /api/update/install` (starts it, returns at once). `501` when updates are off. `/api/status` also carries `autoUpdate` and `updateAvailable`.
 
+### Install locally
+
+`POST /api/servers/{id}/install`, for an enabled stdio server.
+
+- Offered for `uvx <pkg>` and `npx -y <pkg>` (also behind `cmd /c`). A flag the parser does not know means no offer (`mcpm-core::install`).
+- Runs `uv tool install` / `npm install -g` with the server's environment, using the `uv` / `npm` next to the runner. Rewrites the command to the installed program and adds `install { manager, package, flags, command }` to the server.
+- The installed program must answer `initialize` and `tools/list`; otherwise the old command is restored.
+- With an `install` record the same call upgrades; the server is held stopped meanwhile. The record is dropped when the command is edited.
+- The self-updater waits while an install runs.
+
+A "timed out" start error of a stdio server ends with the last lines it wrote to stderr (secrets masked).
+
 ## CLI (`mcpm`)
 
 `daemon` · `gui` (default when run with no args, e.g. double-click) · `status` · `harnesses` · `takeover [<harness>|--all] [--dry-run]` · `restore [<harness>|--all|--snapshot <id>]` · `snapshots` · `servers [list|add|remove|enable|disable]` · `bridge --harness <id>` · `autostart on|off` · `update [--check]` · `uninstall`.

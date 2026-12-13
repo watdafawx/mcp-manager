@@ -114,6 +114,8 @@ pub struct ServerRow {
     pub starting_secs: u64,
     /// Latest line the starting server printed.
     pub progress: Option<String>,
+    /// A local install or update is running.
+    pub installing: bool,
 }
 
 impl ServerRow {
@@ -140,6 +142,7 @@ impl ServerRow {
                 .get("progress")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            installing: v.get("installing").and_then(Value::as_bool) == Some(true),
             cfg,
             state,
         })

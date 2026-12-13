@@ -40,6 +40,8 @@ pub struct Callbacks {
     /// The latest line a stdio child wrote to stderr (download progress while it starts).
     /// Unmasked: it may contain secrets.
     pub on_output: Arc<dyn Fn(String) + Send + Sync>,
+    /// The end of a stdio child's stderr, for error messages. Unmasked.
+    pub tail: Arc<Mutex<String>>,
 }
 
 pub enum McpClient {
@@ -210,7 +212,7 @@ impl StdioClient {
             alive: true,
         }));
         let closed = Arc::new(AtomicBool::new(false));
-        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let stderr_tail = cb.tail.clone();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let (kill_tx, kill_rx) = oneshot::channel::<()>();
 
@@ -436,6 +438,24 @@ fn last_line(text: &str) -> Option<String> {
         .find(|l| !l.is_empty())
 }
 
+/// The last few complete lines a child printed, for a "timed out" error.
+pub fn recent_output(tail: &str) -> String {
+    const LINES: usize = 5;
+    let Some(end) = tail.rfind(['\n', '\r']) else {
+        return String::new();
+    };
+    let mut lines: Vec<String> = tail[..end]
+        .split(['\n', '\r'])
+        .map(|l| plain(l).trim().chars().take(200).collect())
+        .collect();
+    // A full buffer was cut at the front: its first line may hold half a secret.
+    if tail.len() + 4 >= STDERR_TAIL && !lines.is_empty() {
+        lines.remove(0);
+    }
+    lines.retain(|l| !l.is_empty());
+    lines[lines.len().saturating_sub(LINES)..].join("\n")
+}
+
 /// Drops ANSI escape sequences and other control characters.
 fn plain(s: &str) -> String {
     let mut out = String::new();
@@ -456,7 +476,11 @@ fn plain(s: &str) -> String {
 /// Windows resolves `npx`, `.cmd` and `.bat` shims only through PATH/PATHEXT. We resolve them
 /// ourselves (std then runs `.cmd`/`.bat` through cmd.exe with safe quoting); unresolvable
 /// commands fall back to `cmd /C`, the equivalent of the relay's `needsShell`.
-fn build_command(command: &str, args: &[String], env: &BTreeMap<String, String>) -> Command {
+pub(crate) fn build_command(
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Command {
     let mut cmd = match resolve_program(command, env) {
         Some(p) => {
             let mut c = Command::new(p);
@@ -715,7 +739,13 @@ impl Drop for HttpClient {
 
 #[cfg(test)]
 mod output_tests {
-    use super::last_line;
+    use super::{last_line, recent_output};
+
+    #[test]
+    fn recent_output_keeps_the_last_complete_lines() {
+        assert_eq!(recent_output("no newline yet"), "");
+        assert_eq!(recent_output("1\n2\r\n\n3\n4\n5\n6\nhalf"), "2\n3\n4\n5\n6");
+    }
 
     #[test]
     fn last_complete_line_without_escapes() {

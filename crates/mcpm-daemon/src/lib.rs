@@ -13,6 +13,7 @@ pub mod core_impl;
 pub mod coreops;
 pub mod daemon;
 pub mod http_client;
+pub mod install;
 pub mod jobobject;
 pub mod logging;
 pub mod mask;

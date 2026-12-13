@@ -1,7 +1,8 @@
 //! Servers page: library list with exposure badges, detail/edit pane, add form.
 
 use eframe::egui::{self, RichText, Ui};
-use mcpm_core::model::{InstanceMode, Transport};
+use mcpm_core::install::plan;
+use mcpm_core::model::{InstanceMode, PackageManager, Transport};
 
 use crate::app::App;
 use crate::form::{Kind, ServerForm};
@@ -181,7 +182,7 @@ fn server_row(
 ) {
     let cfg = &row.cfg;
     ui.horizontal(|ui| {
-        let dot = state_icon(ui, pal, row.state);
+        let dot = state_icon(ui, pal, shown_state(row));
         match &row.last_error {
             Some(e) if matches!(row.state, RunState::Error | RunState::Failed) => {
                 dot.on_hover_text(e)
@@ -221,6 +222,7 @@ fn server_row(
                 jobs.push(Job::Restart(cfg.id.clone()));
             }
             let tools = match row.state {
+                _ if row.installing => "installing…".to_string(),
                 RunState::Starting => format!("starting… {}s", row.starting_secs),
                 RunState::Running => format!("{} tools", row.tool_count),
                 _ if row.tool_count > 0 => format!("{} tools", row.tool_count),
@@ -262,6 +264,67 @@ fn server_row(
             }
         }
     });
+}
+
+/// An install looks like a start: it gets the spinner too.
+fn shown_state(row: &ServerRow) -> RunState {
+    if row.installing {
+        RunState::Starting
+    } else {
+        row.state
+    }
+}
+
+/// What the install button says and why, or `None` when this server has nothing to install.
+fn install_offer(row: &ServerRow) -> Option<(&'static str, String)> {
+    if let Some(i) = row.cfg.installed() {
+        let by = match i.manager {
+            PackageManager::Uv => "uv",
+            PackageManager::Npm => "npm",
+        };
+        return Some(("Update", format!("Installed with {by}: {}", i.package)));
+    }
+    let Transport::Stdio { command, args, .. } = &row.cfg.transport else {
+        return None;
+    };
+    let p = plan(command, args)?;
+    let runner = match p.manager {
+        PackageManager::Uv => "uvx",
+        PackageManager::Npm => "npx",
+    };
+    Some((
+        "Install locally",
+        format!(
+            "Install {} once and run it directly instead of through {runner}.",
+            p.package
+        ),
+    ))
+}
+
+/// Returns true when the button was clicked.
+fn install_section(ui: &mut Ui, pal: &Palette, row: &ServerRow, dirty: bool) -> bool {
+    let Some((label, note)) = install_offer(row) else {
+        return false;
+    };
+    ui.add_space(6.0);
+    let mut clicked = false;
+    if row.installing {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("installing… this can take a few minutes");
+        });
+    } else {
+        clicked = ui
+            .add_enabled(row.cfg.enabled && !dirty, egui::Button::new(label))
+            .on_disabled_hover_text(if dirty {
+                "Save or revert your changes first"
+            } else {
+                "Enable the server first"
+            })
+            .clicked();
+    }
+    ui.label(RichText::new(note).small().color(pal.muted));
+    clicked
 }
 
 /// Status dot, or a spinner while the server starts.
@@ -331,7 +394,7 @@ fn edit_pane(app: &mut App, ui: &mut Ui, pal: &Palette) {
     let mut loading_tools = false;
 
     ui.horizontal(|ui| {
-        state_icon(ui, pal, row.state);
+        state_icon(ui, pal, shown_state(&row));
         ui.label(RichText::new(&row.cfg.name).heading());
         theme::right(ui, |ui| {
             if ui.small_button("×").on_hover_text("Close").clicked() {
@@ -397,6 +460,11 @@ fn edit_pane(app: &mut App, ui: &mut Ui, pal: &Palette) {
             }
         }
         st.reveal = reveal;
+    }
+
+    let install = install_section(ui, pal, &row, st.form != st.pristine);
+    if install {
+        jobs.push(Job::Install(id.clone()));
     }
 
     // pinned tools
@@ -500,6 +568,10 @@ fn edit_pane(app: &mut App, ui: &mut Ui, pal: &Palette) {
     if loading_tools {
         app.data.tools.insert(id.clone(), ToolsState::Loading);
         jobs.push(Job::LoadTools(id.clone()));
+    }
+
+    if install && let Some(r) = app.data.servers.iter_mut().find(|r| r.cfg.id == id) {
+        r.installing = true; // shown at once; the next poll confirms it
     }
 
     // actions
@@ -886,6 +958,27 @@ fn kv_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_is_offered_for_uvx_and_update_after_it() {
+        let row = |v: serde_json::Value| ServerRow::from_value(&v).unwrap();
+        let uvx = row(serde_json::json!({
+            "id": "a", "name": "a",
+            "transport": {"type": "stdio", "command": "uvx", "args": ["foxmcp", "--stdio"]}
+        }));
+        assert_eq!(install_offer(&uvx).unwrap().0, "Install locally");
+        let done = row(serde_json::json!({
+            "id": "a", "name": "a",
+            "transport": {"type": "stdio", "command": "foxmcp.exe", "args": ["--stdio"]},
+            "install": {"manager": "uv", "package": "foxmcp", "command": "foxmcp.exe"}
+        }));
+        assert_eq!(install_offer(&done).unwrap().0, "Update");
+        let other = row(serde_json::json!({
+            "id": "a", "name": "a",
+            "transport": {"type": "stdio", "command": "node", "args": ["x.js"]}
+        }));
+        assert_eq!(install_offer(&other), None);
+    }
 
     #[test]
     fn summaries_are_short() {

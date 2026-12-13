@@ -75,6 +75,10 @@ fn mask_map(m: &BTreeMap<String, String>) -> BTreeMap<String, String> {
 /// A copy of `cfg` safe to show: env/header values, URL secrets and secret-looking args hidden.
 pub fn mask_config(cfg: &ServerConfig) -> ServerConfig {
     let mut c = cfg.clone();
+    if let Some(i) = &mut c.install {
+        i.package = mask_url(&i.package);
+        i.flags = i.flags.iter().map(|f| mask_url(f)).collect();
+    }
     c.transport = match &cfg.transport {
         Transport::Stdio {
             command,
@@ -216,6 +220,7 @@ mod tests {
             start_timeout_secs: None,
             idle_timeout_mins: None,
             origin: None,
+            install: None,
         }
     }
 

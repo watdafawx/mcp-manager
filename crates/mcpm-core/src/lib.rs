@@ -4,6 +4,7 @@
 pub mod discovery;
 pub mod edit;
 pub mod harness;
+pub mod install;
 pub mod model;
 pub mod paths;
 pub mod restore;

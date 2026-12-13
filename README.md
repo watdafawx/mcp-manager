@@ -49,6 +49,13 @@ window. The right-click menu has:
 
 ![Tray menu with an update waiting](docs/screenshots/tray-update-menu.png)
 
+## Install a server locally
+
+A server started with `uvx` or `npx` has an **Install locally** button in its panel. It installs
+the package (`uv tool install` or `npm install -g`), points the server at the installed program
+and starts it. If that does not answer, the old command comes back. The button then reads
+**Update**.
+
 ## Updates
 
 The daemon asks GitHub for the latest release 20 seconds after it starts and every 6 hours. A

@@ -125,6 +125,7 @@ fn fs_server() -> ServerConfig {
         start_timeout_secs: None,
         idle_timeout_mins: None,
         origin: None,
+        install: None,
     }
 }
 

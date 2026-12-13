@@ -177,6 +177,7 @@ impl ServerForm {
             idle_timeout_mins: self.idle_timeout.trim().parse().ok(),
             // The daemon keeps the stored origin on update; new servers have none.
             origin: None,
+            install: None,
         })
     }
 }

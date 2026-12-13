@@ -18,6 +18,8 @@ use crate::model::{
 use crate::state::{Level, Msg, Page, PlanView};
 
 pub const POLL_EVERY: Duration = Duration::from_secs(2);
+/// The daemon gives each package manager command 10 minutes, then starts the server.
+const INSTALL_WAIT: Duration = Duration::from_secs(15 * 60);
 
 /// What the window is looking at; decides which extra data the poll fetches.
 #[derive(Debug, Clone, Default)]
@@ -60,6 +62,8 @@ pub enum Job {
         on: bool,
     },
     Restart(String),
+    /// Install a uvx/npx server locally, or update that install.
+    Install(String),
     Remove(String),
     /// Add (`editing == false`) or update a server.
     Save {
@@ -318,7 +322,7 @@ impl Runner {
             self.send(Msg::Busy(-1));
             return;
         }
-        if matches!(job, Job::Restart(_) | Job::LoadTools(_)) {
+        if matches!(job, Job::Restart(_) | Job::LoadTools(_) | Job::Install(_)) {
             self.wait_for_server(job);
             return;
         }
@@ -340,7 +344,7 @@ impl Runner {
     fn run_job(&mut self, job: Job) -> (Result<Option<String>, ApiError>, bool) {
         match job {
             // Handled by `job` before it gets here.
-            Job::Start | Job::Restart(_) | Job::LoadTools(_) => (Ok(None), false),
+            Job::Start | Job::Restart(_) | Job::LoadTools(_) | Job::Install(_) => (Ok(None), false),
             Job::Refresh => (Ok(None), true),
             Job::SetEnabled { id, on } => {
                 let verb = if on { "enable" } else { "disable" };
@@ -448,8 +452,8 @@ impl Runner {
         }
     }
 
-    /// Restart and tool loading wait for a server to start, which can take minutes on a first
-    /// run. They get their own thread so polling goes on and the window shows the progress.
+    /// Restart, tool loading and installs wait for a server to start, which can take minutes on a
+    /// first run. They get their own thread so polling goes on and the window shows the progress.
     fn wait_for_server(&mut self, job: Job) {
         let conn = match self.connection() {
             Ok(c) => c.slow(),
@@ -476,6 +480,17 @@ impl Runner {
                 Job::Restart(id) => {
                     match conn.post(&format!("/api/servers/{id}/restart"), &json!({})) {
                         Ok(_) => send(Msg::Toast(Level::Info, format!("Restarted {id}"))),
+                        Err(e) => send(Msg::Toast(Level::Error, e.to_string())),
+                    }
+                }
+                Job::Install(id) => {
+                    let conn = conn.with_timeout(INSTALL_WAIT);
+                    match conn.post(&format!("/api/servers/{id}/install"), &json!({})) {
+                        Ok(v) => {
+                            let updated = v.get("updated").and_then(Value::as_bool) == Some(true);
+                            let verb = if updated { "Updated" } else { "Installed" };
+                            send(Msg::Toast(Level::Info, format!("{verb} {id}")));
+                        }
                         Err(e) => send(Msg::Toast(Level::Error, e.to_string())),
                     }
                 }

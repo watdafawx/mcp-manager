@@ -5,6 +5,7 @@
 //! GET    /api/servers                    POST /api/servers (add)
 //! GET    /api/servers/{id}[?reveal=1]    PUT  /api/servers/{id}   DELETE /api/servers/{id}
 //! POST   /api/servers/{id}/enable | disable | restart
+//! POST   /api/servers/{id}/install       (install locally, or update that install)
 //! GET    /api/servers/{id}/tools
 //! GET    /api/calls[?limit=N]
 //! POST   /api/shutdown
@@ -243,6 +244,10 @@ pub async fn handle(st: Arc<AppState>, req: Request<Incoming>) -> Response<Body>
                 Err(r) => return r,
             };
             mask::restore_masked(&old, &mut cfg);
+            cfg.install = old.install.clone();
+            if cfg.installed().is_none() {
+                cfg.install = None;
+            }
             match st.pool.update_server(cfg) {
                 Ok(c) => ok(serde_json::to_value(mask::mask_config(&c)).unwrap_or_default()),
                 Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
@@ -268,6 +273,21 @@ pub async fn handle(st: Arc<AppState>, req: Request<Incoming>) -> Response<Body>
             match st.pool.restart_server(id, None, None).await {
                 Ok(v) => ok(v),
                 Err(e) => err(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        }
+        (&Method::POST, ["api", "servers", id, "install"]) => {
+            if st.pool.server(id).is_none() {
+                return err(StatusCode::NOT_FOUND, "unknown server");
+            }
+            // Spawned: closing the window must not stop an install halfway.
+            let (pool, id) = (st.pool.clone(), id.to_string());
+            match tokio::spawn(async move { crate::install::run(&pool, &id).await }).await {
+                Ok(Ok(v)) => ok(v),
+                Ok(Err(e)) => err(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+                Err(e) => err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("install failed: {e}"),
+                ),
             }
         }
         (&Method::GET, ["api", "servers", id, "tools"]) => {

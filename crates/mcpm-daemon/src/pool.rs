@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::client::{Callbacks, McpClient};
+use crate::client::{Callbacks, McpClient, recent_output};
 use crate::logging::Logger;
 use crate::mask;
 use crate::storage;
@@ -179,6 +179,8 @@ struct Inner {
     calls: Mutex<VecDeque<CallEntry>>,
     /// Tool calls being served right now (the updater waits for zero).
     in_flight: AtomicUsize,
+    /// Servers being installed or updated; `true` = their program must not be started.
+    installing: Mutex<HashMap<String, bool>>,
     events: broadcast::Sender<()>,
     opts: PoolOptions,
     log: Arc<Logger>,
@@ -205,6 +207,32 @@ impl Drop for InFlight<'_> {
 #[derive(Clone)]
 pub struct Pool {
     inner: Arc<Inner>,
+}
+
+/// One install or update of a server. Holds off the self-updater like a tool call does.
+pub(crate) struct InstallGuard {
+    pool: Pool,
+    id: String,
+}
+
+impl InstallGuard {
+    /// Stops the server and keeps it stopped, so its files can be replaced.
+    pub(crate) fn hold(&self) {
+        self.pool.set_hold(&self.id, true);
+        self.pool.close_instances_for(&self.id);
+    }
+
+    pub(crate) fn release(&self) {
+        self.pool.set_hold(&self.id, false);
+    }
+}
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        self.pool.inner.installing.lock().unwrap().remove(&self.id);
+        self.pool.inner.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.pool.notify_changed();
+    }
 }
 
 fn instance_key(cfg: &ServerConfig, session: Option<&str>) -> String {
@@ -247,6 +275,20 @@ fn direct_tool(server: &str, tool: &str, meta: Option<&Value>) -> PinnedTool {
             .unwrap_or_else(|| json!({ "type": "object", "additionalProperties": true })),
         server: server.to_string(),
         tool: tool.to_string(),
+    }
+}
+
+/// Adds what a stdio server last printed to a "timed out" error, so a slow download can be told
+/// from a server that is stuck.
+fn with_output(error: String, cfg: &ServerConfig, tail: &Mutex<String>) -> String {
+    if !matches!(cfg.transport, Transport::Stdio { .. }) || !error.contains("timed out") {
+        return error;
+    }
+    let output = recent_output(&tail.lock().unwrap());
+    if output.is_empty() {
+        format!("{error}. The server printed nothing.")
+    } else {
+        format!("{error}. Last output:\n{output}")
     }
 }
 
@@ -313,6 +355,7 @@ impl Pool {
                 instances: Mutex::new(HashMap::new()),
                 calls: Mutex::new(VecDeque::new()),
                 in_flight: AtomicUsize::new(0),
+                installing: Mutex::new(HashMap::new()),
                 events,
                 opts,
                 log,
@@ -462,6 +505,25 @@ impl Pool {
         Ok(())
     }
 
+    pub(crate) fn begin_install(&self, id: &str) -> Result<InstallGuard> {
+        let mut installing = self.inner.installing.lock().unwrap();
+        if installing.contains_key(id) {
+            bail!("MCP server \"{id}\" is already being installed");
+        }
+        installing.insert(id.to_string(), false);
+        self.inner.in_flight.fetch_add(1, Ordering::Relaxed);
+        Ok(InstallGuard {
+            pool: self.clone(),
+            id: id.to_string(),
+        })
+    }
+
+    fn set_hold(&self, id: &str, on: bool) {
+        if let Some(h) = self.inner.installing.lock().unwrap().get_mut(id) {
+            *h = on;
+        }
+    }
+
     // ----- instances --------------------------------------------------------------------------
 
     fn close_instances_for(&self, server_id: &str) {
@@ -589,6 +651,9 @@ impl Pool {
         {
             bail!("MCP server \"{server_id}\" is not exposed to {h}");
         }
+        if self.inner.installing.lock().unwrap().get(server_id) == Some(&true) {
+            bail!("MCP server \"{server_id}\" is being updated, try again shortly");
+        }
         let key = instance_key(&cfg, session);
         let inst = self
             .inner
@@ -673,7 +738,9 @@ impl Pool {
         let w1 = weak.clone();
         let w2 = weak.clone();
         let w3 = weak;
+        let tail = Arc::new(Mutex::new(String::new()));
         let cb = Callbacks {
+            tail: tail.clone(),
             on_exit: Arc::new(move |msg| {
                 if let Some(i) = w1.upgrade() {
                     let mut s = i.state.lock().unwrap();
@@ -753,7 +820,7 @@ impl Pool {
                     Err(_) => format!("timed out starting MCP server after {}s", budget.as_secs()),
                     Ok(Ok(_)) => unreachable!(),
                 };
-                let msg = mask::mask_text(&raw, &secrets);
+                let msg = mask::mask_text(&with_output(raw, &cfg, &tail), &secrets);
                 let mut s = inst.state.lock().unwrap();
                 let mut next = String::new();
                 if s.generation == generation {
@@ -855,6 +922,7 @@ impl Pool {
                 v["status"] = json!(status);
                 v["toolCount"] = json!(tool_count);
                 v["activeSessions"] = json!(active);
+                v["installing"] = json!(self.inner.installing.lock().unwrap().contains_key(&s.id));
                 if let Some((secs, output)) = starting {
                     v["startingSecs"] = json!(secs);
                     v["progress"] = json!(output);
@@ -1219,6 +1287,7 @@ mod tests {
             start_timeout_secs: None,
             idle_timeout_mins: None,
             origin: None,
+            install: None,
         }
     }
 

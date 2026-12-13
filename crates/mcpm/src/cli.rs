@@ -234,6 +234,7 @@ pub fn build_server(a: &AddArgs) -> Result<ServerConfig> {
         start_timeout_secs: None,
         idle_timeout_mins: None,
         origin: None,
+        install: None,
     })
 }
 
