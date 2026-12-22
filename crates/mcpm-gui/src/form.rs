@@ -23,6 +23,8 @@ pub struct ServerForm {
     pub cwd: String,
     pub env: Vec<(String, String)>,
     pub url: String,
+    /// Shortcut for `Authorization: Bearer <token>`; kept out of `headers`.
+    pub bearer: String,
     pub headers: Vec<(String, String)>,
     pub mode: InstanceMode,
     pub enabled: bool,
@@ -46,6 +48,7 @@ impl Default for ServerForm {
             cwd: String::new(),
             env: Vec::new(),
             url: String::new(),
+            bearer: String::new(),
             headers: Vec::new(),
             mode: InstanceMode::Shared,
             enabled: true,
@@ -61,6 +64,44 @@ fn pairs(m: &BTreeMap<String, String>) -> Vec<(String, String)> {
     m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
+/// What the daemon shows in place of a secret; saving it back keeps the stored value.
+const MASK: &str = "••••";
+const AUTH: &str = "authorization";
+
+/// Splits the bearer token out of the header rows: `Authorization: Bearer x` -> `x`.
+/// A masked `Authorization` value is kept as the mask so saving still keeps the stored one.
+fn split_bearer(headers: &BTreeMap<String, String>) -> (String, Vec<(String, String)>) {
+    let mut bearer = String::new();
+    let mut rest = Vec::new();
+    for (k, v) in headers {
+        let is_auth = k.trim().eq_ignore_ascii_case(AUTH);
+        let v_trim = v.trim();
+        let token = v_trim
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("bearer "))
+            .map(|_| v_trim[7..].trim());
+        match (is_auth, token) {
+            (true, Some(t)) if bearer.is_empty() => bearer = t.to_string(),
+            (true, None) if v == MASK && bearer.is_empty() => bearer = MASK.to_string(),
+            _ => rest.push((k.clone(), v.clone())),
+        }
+    }
+    (bearer, rest)
+}
+
+/// Accepts a pasted bare token or a whole `Bearer <token>` / `Authorization: Bearer <token>`.
+fn clean_bearer(raw: &str) -> String {
+    let t = raw.trim();
+    let t = t
+        .get(..14)
+        .filter(|p| p.eq_ignore_ascii_case("authorization:"))
+        .map_or(t, |_| t[14..].trim());
+    t.get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("bearer "))
+        .map_or(t, |_| t[7..].trim())
+        .to_string()
+}
+
 fn to_map(rows: &[(String, String)]) -> BTreeMap<String, String> {
     rows.iter()
         .filter(|(k, _)| !k.trim().is_empty())
@@ -68,7 +109,123 @@ fn to_map(rows: &[(String, String)]) -> BTreeMap<String, String> {
         .collect()
 }
 
+fn trim_punct(s: &str) -> &str {
+    s.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '<' | '>'))
+}
+
+fn str_map(v: Option<&serde_json::Value>) -> BTreeMap<String, String> {
+    v.and_then(|v| v.as_object())
+        .map(|o| {
+            o.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 impl ServerForm {
+    /// Fills the form from pasted text: a JSON server entry (`{"url": ..}`, `{"command": ..}`, or
+    /// `{"mcpServers": {"name": {..}}}`), or loose text holding an `http(s)` URL and a bearer
+    /// token (a copied connection panel, `curl -H "Authorization: Bearer ..."`, ...).
+    /// Returns false, changing nothing, when no endpoint or command was found.
+    pub fn fill_from_paste(&mut self, text: &str) -> bool {
+        let text = text.trim();
+        if text.starts_with('{')
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(text)
+        {
+            return self.fill_from_json(&v);
+        }
+        let words: Vec<&str> = text.split_whitespace().map(trim_punct).collect();
+        let Some(url) = words
+            .iter()
+            .find(|w| w.starts_with("http://") || w.starts_with("https://"))
+        else {
+            return false;
+        };
+        let mut token = None;
+        for (i, w) in words.iter().enumerate() {
+            if w.eq_ignore_ascii_case("bearer") {
+                let mut j = i + 1;
+                // "Bearer Token  c8195…" (a labelled value) as well as "Bearer c8195…".
+                while words
+                    .get(j)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("token") || *n == ":")
+                {
+                    j += 1;
+                }
+                token = words.get(j).map(|t| t.to_string());
+                break;
+            }
+        }
+        // Otherwise the one long token-looking word (a UUID, `sk-…`) that is not the URL.
+        let token = token.or_else(|| {
+            let mut likely = words.iter().filter(|w| {
+                w.len() >= 16
+                    && !w.contains("://")
+                    && w.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            });
+            let first = likely.next()?;
+            likely.next().is_none().then(|| first.to_string())
+        });
+        self.kind = Kind::Http;
+        self.url = url.to_string();
+        if let Some(t) = token {
+            self.bearer = clean_bearer(&t);
+        }
+        true
+    }
+
+    fn fill_from_json(&mut self, v: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        // Unwrap `{"mcpServers": {"name": {..}}}` (or `servers`) to the single entry.
+        let mut entry = v;
+        let mut name = None;
+        for key in ["mcpServers", "servers"] {
+            if let Some(map) = v.get(key).and_then(Value::as_object)
+                && let Some((n, e)) = map.iter().next()
+            {
+                name = Some(n.clone());
+                entry = e;
+            }
+        }
+        let url = entry
+            .get("url")
+            .or_else(|| entry.get("serverUrl"))
+            .and_then(Value::as_str);
+        let command = entry.get("command").and_then(Value::as_str);
+        if url.is_none() && command.is_none() {
+            return false;
+        }
+        if let Some(url) = url {
+            self.kind = Kind::Http;
+            self.url = url.trim().to_string();
+            let (bearer, rest) = split_bearer(&str_map(entry.get("headers")));
+            self.bearer = bearer;
+            self.headers = rest;
+        } else if let Some(command) = command {
+            self.kind = Kind::Stdio;
+            self.command = command.to_string();
+            self.args = entry
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            self.env = pairs(&str_map(entry.get("env")));
+        }
+        if self.id.trim().is_empty()
+            && let Some(n) = name.filter(|n| valid_server_id(n))
+        {
+            self.id = n;
+        }
+        true
+    }
+
     pub fn from_config(c: &ServerConfig) -> Self {
         let mut f = Self {
             editing: Some(c.id.clone()),
@@ -110,7 +267,7 @@ impl ServerForm {
             Transport::Http { url, headers } => {
                 self.kind = Kind::Http;
                 self.url = url.clone();
-                self.headers = pairs(headers);
+                (self.bearer, self.headers) = split_bearer(headers);
             }
         }
     }
@@ -149,10 +306,18 @@ impl ServerForm {
                 if !(url.starts_with("http://") || url.starts_with("https://")) {
                     return Err("url must start with http:// or https://".into());
                 }
-                Transport::Http {
-                    url,
-                    headers: to_map(&self.headers),
+                let mut headers = to_map(&self.headers);
+                let bearer = clean_bearer(&self.bearer);
+                if !bearer.is_empty() {
+                    headers.retain(|k, _| !k.eq_ignore_ascii_case(AUTH));
+                    let value = if bearer == MASK {
+                        bearer
+                    } else {
+                        format!("Bearer {bearer}")
+                    };
+                    headers.insert("Authorization".into(), value);
                 }
+                Transport::Http { url, headers }
             }
         };
         let name = self.name.trim();
@@ -230,6 +395,95 @@ mod tests {
             ..Default::default()
         };
         assert!(f.to_config().is_err());
+    }
+
+    #[test]
+    fn bearer_token_becomes_authorization_header() {
+        let mut f = ServerForm {
+            id: "h".into(),
+            kind: Kind::Http,
+            url: "http://127.0.0.1:2587/mcp".into(),
+            bearer: " Authorization: Bearer abc-123 ".into(),
+            headers: vec![
+                ("authorization".into(), "old".into()),
+                ("X-A".into(), "1".into()),
+            ],
+            ..Default::default()
+        };
+        let c = f.to_config().unwrap();
+        let Transport::Http { headers, .. } = &c.transport else {
+            panic!()
+        };
+        assert_eq!(headers["Authorization"], "Bearer abc-123");
+        assert_eq!(headers.len(), 2);
+        // Loading it back moves the token to its own field.
+        f = ServerForm::from_config(&c);
+        assert_eq!(f.bearer, "abc-123");
+        assert_eq!(f.headers, vec![("X-A".to_string(), "1".to_string())]);
+        // A bare token and a masked one both survive.
+        f.bearer = "bare".into();
+        assert_eq!(f.to_config().unwrap().transport, {
+            let mut h = headers.clone();
+            h.insert("Authorization".into(), "Bearer bare".into());
+            Transport::Http {
+                url: "http://127.0.0.1:2587/mcp".into(),
+                headers: h,
+            }
+        });
+        f.bearer = MASK.into();
+        let Transport::Http { headers, .. } = f.to_config().unwrap().transport else {
+            panic!()
+        };
+        assert_eq!(headers["Authorization"], MASK);
+        // Non-bearer Authorization stays a plain header row.
+        let basic = BTreeMap::from([("Authorization".to_string(), "Basic xyz".to_string())]);
+        let (b, rest) = split_bearer(&basic);
+        assert!(b.is_empty() && rest.len() == 1);
+    }
+
+    #[test]
+    fn paste_reads_a_copied_connection_panel() {
+        let mut f = ServerForm::default();
+        assert!(f.fill_from_paste(
+            "Connection\nPort 2587\nEndpoint http://127.0.0.1:2587/mcp\n\
+             Bearer Token c81950d2-d152-49cf-a922-0a09888dc09b"
+        ));
+        assert_eq!(f.kind, Kind::Http);
+        assert_eq!(f.url, "http://127.0.0.1:2587/mcp");
+        assert_eq!(f.bearer, "c81950d2-d152-49cf-a922-0a09888dc09b");
+    }
+
+    #[test]
+    fn paste_reads_curl_headers_and_bare_tokens() {
+        let mut f = ServerForm::default();
+        assert!(f.fill_from_paste(r#"curl "https://h.io/mcp" -H "Authorization: Bearer abc123""#));
+        assert_eq!(
+            (f.url.as_str(), f.bearer.as_str()),
+            ("https://h.io/mcp", "abc123")
+        );
+        let mut f = ServerForm::default();
+        assert!(f.fill_from_paste("https://h.io/mcp  0123456789abcdef0123"));
+        assert_eq!(f.bearer, "0123456789abcdef0123");
+        let mut f = ServerForm::default();
+        assert!(!f.fill_from_paste("just some words"));
+        assert_eq!(f, ServerForm::default());
+    }
+
+    #[test]
+    fn paste_reads_json_entries() {
+        let mut f = ServerForm::default();
+        assert!(f.fill_from_paste(
+            r#"{"mcpServers":{"foo":{"url":"http://h/mcp","headers":{"Authorization":"Bearer t0k","X-A":"1"}}}}"#
+        ));
+        assert_eq!((f.id.as_str(), f.bearer.as_str()), ("foo", "t0k"));
+        assert_eq!(f.headers, vec![("X-A".to_string(), "1".to_string())]);
+        let mut f = ServerForm::default();
+        assert!(f.fill_from_paste(r#"{"command":"npx","args":["-y","x"],"env":{"K":"v"}}"#));
+        assert_eq!(
+            (f.kind, f.command.as_str(), f.args.as_str()),
+            (Kind::Stdio, "npx", "-y\nx")
+        );
+        assert_eq!(f.env, vec![("K".to_string(), "v".to_string())]);
     }
 
     #[test]

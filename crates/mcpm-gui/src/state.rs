@@ -67,6 +67,19 @@ pub enum ToolsState {
     Failed(String),
 }
 
+/// Outcome of "Test connection" on a form that has not been saved.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TestState {
+    Running,
+    Ok {
+        tools: usize,
+        /// The first few tool names.
+        names: Vec<String>,
+        ms: u64,
+    },
+    Failed(String),
+}
+
 /// Dry-run result shown before a takeover is applied.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanView {
@@ -106,6 +119,11 @@ pub enum Msg {
         id: String,
         cfg: Box<ServerConfig>,
     },
+    /// Result of a connection test; `key` is the server id being edited, or `""` for the add form.
+    Test {
+        key: String,
+        state: TestState,
+    },
     Plan(PlanView),
     Toast(Level, String),
     Busy(i32),
@@ -129,6 +147,8 @@ pub struct AppData {
     /// Unmasked configs fetched on request, by server id.
     pub revealed: HashMap<String, ServerConfig>,
     pub plan: Option<PlanView>,
+    /// Latest connection test: `(key, state)`, see [`Msg::Test`].
+    pub test: Option<(String, TestState)>,
     pub toasts: Vec<Toast>,
     pub busy: i32,
     pub autostart: Option<String>,
@@ -174,6 +194,7 @@ impl AppData {
             Msg::Revealed { id, cfg } => {
                 self.revealed.insert(id, *cfg);
             }
+            Msg::Test { key, state } => self.test = Some((key, state)),
             Msg::Plan(p) => self.plan = Some(p),
             Msg::Toast(level, text) => self.toast(level, text),
             Msg::Busy(d) => self.busy = (self.busy + d).max(0),

@@ -849,6 +849,40 @@ impl Pool {
         }
     }
 
+    /// Connects once with a throwaway client, lists the tools and closes it again.
+    /// Nothing is stored, cached or counted as a failed start. Errors are masked.
+    pub async fn probe_server(&self, cfg: ServerConfig) -> Result<Vec<Value>> {
+        let secrets = mask::secrets(&cfg);
+        let tail = Arc::new(Mutex::new(String::new()));
+        let cb = Callbacks {
+            tail: tail.clone(),
+            on_exit: Arc::new(|_| {}),
+            on_tools_changed: Arc::new(|| {}),
+            on_output: Arc::new(|_| {}),
+        };
+        let per_request = crate::client::start_timeout(&cfg);
+        let budget = match cfg.start_timeout_secs {
+            Some(_) => per_request * 2 + Duration::from_secs(10),
+            None => self.inner.opts.connect_timeout,
+        };
+        let attempt = tokio::time::timeout(budget, async {
+            let client = McpClient::connect(&cfg, cb).await?;
+            let tools = client.list_tools_within(per_request).await;
+            client.close();
+            tools
+        })
+        .await;
+        let raw = match attempt {
+            Ok(Ok(tools)) => return Ok(tools),
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(_) => format!("timed out after {}s", budget.as_secs()),
+        };
+        Err(anyhow!(mask::mask_text(
+            &with_output(raw, &cfg, &tail),
+            &secrets
+        )))
+    }
+
     /// Cached tool list of an instance; refetches after a `list_changed`.
     async fn tools_of(
         &self,

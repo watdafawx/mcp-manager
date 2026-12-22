@@ -4,6 +4,7 @@
 //! GET    /api/status
 //! GET    /api/servers                    POST /api/servers (add)
 //! GET    /api/servers/{id}[?reveal=1]    PUT  /api/servers/{id}   DELETE /api/servers/{id}
+//! POST   /api/servers/test {config}      (connect once, list tools, save nothing)
 //! POST   /api/servers/{id}/enable | disable | restart
 //! POST   /api/servers/{id}/install       (install locally, or update that install)
 //! GET    /api/servers/{id}/tools
@@ -221,6 +222,51 @@ pub async fn handle(st: Arc<AppState>, req: Request<Incoming>) -> Response<Body>
                     err(StatusCode::CONFLICT, e.to_string())
                 }
                 Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        // Try a config without saving it. `ok: false` is an answer, not an HTTP error.
+        (&Method::POST, ["api", "servers", "test"]) => {
+            let mut body = match read_json(req).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            // The id is not needed to try a config out.
+            if let Some(obj) = body.as_object_mut()
+                && obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                obj.insert("id".into(), json!("test"));
+            }
+            let mut cfg = match parse_server(body, None) {
+                Ok(c) => c,
+                Err(r) => return r,
+            };
+            // Editing a saved server: masked values mean "the stored ones".
+            if let Some(old) = st.pool.server(cfg.id.trim()) {
+                mask::restore_masked(&old, &mut cfg);
+            }
+            let cfg = match crate::pool::normalize_server(cfg) {
+                Ok(c) => c,
+                Err(e) => return ok(json!({ "ok": false, "error": e.to_string() })),
+            };
+            let started = std::time::Instant::now();
+            match st.pool.probe_server(cfg).await {
+                Ok(tools) => {
+                    let names: Vec<&str> = tools
+                        .iter()
+                        .filter_map(|t| t.get("name").and_then(Value::as_str))
+                        .take(8)
+                        .collect();
+                    ok(json!({
+                        "ok": true,
+                        "tools": tools.len(),
+                        "names": names,
+                        "ms": started.elapsed().as_millis() as u64,
+                    }))
+                }
+                Err(e) => ok(json!({ "ok": false, "error": e.to_string() })),
             }
         }
         (&Method::GET, ["api", "servers", id]) => match st.pool.server(id) {

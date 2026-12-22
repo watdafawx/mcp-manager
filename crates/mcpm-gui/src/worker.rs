@@ -15,11 +15,13 @@ use crate::client::{self, ApiError, Conn};
 use crate::model::{
     CallRow, HarnessRow, HarnessState, Plan, ServerRow, SnapRow, Status, ToolInfo, UpdateInfo,
 };
-use crate::state::{Level, Msg, Page, PlanView};
+use crate::state::{Level, Msg, Page, PlanView, TestState};
 
 pub const POLL_EVERY: Duration = Duration::from_secs(2);
 /// The daemon gives each package manager command 10 minutes, then starts the server.
 const INSTALL_WAIT: Duration = Duration::from_secs(15 * 60);
+/// A test may start a child (first `npx` run) before it answers.
+const TEST_WAIT: Duration = Duration::from_secs(5 * 60);
 
 /// What the window is looking at; decides which extra data the poll fetches.
 #[derive(Debug, Clone, Default)]
@@ -71,6 +73,12 @@ pub enum Job {
         cfg: Box<ServerConfig>,
     },
     LoadTools(String),
+    /// Connect once with an unsaved config and report the tool count. `key` = server id being
+    /// edited, `""` for the add form.
+    TestConnection {
+        key: String,
+        cfg: Box<ServerConfig>,
+    },
     Reveal(String),
     /// Dry run for one harness id, or `"all"`.
     PlanTakeover(String),
@@ -120,6 +128,32 @@ struct Runner {
     tick: u64,
     /// Daemon version seen last (an install is done when it changes).
     version: String,
+}
+
+/// `POST /api/servers/test` reply -> what the form shows.
+fn parse_test(v: &Value) -> TestState {
+    if v.get("ok").and_then(Value::as_bool) == Some(true) {
+        TestState::Ok {
+            tools: v.get("tools").and_then(Value::as_u64).unwrap_or(0) as usize,
+            names: v
+                .get("names")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|n| n.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            ms: v.get("ms").and_then(Value::as_u64).unwrap_or(0),
+        }
+    } else {
+        TestState::Failed(
+            v.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("the test failed")
+                .to_string(),
+        )
+    }
 }
 
 fn parse<T: serde::de::DeserializeOwned>(v: Value, what: &str) -> Result<T, ApiError> {
@@ -322,7 +356,10 @@ impl Runner {
             self.send(Msg::Busy(-1));
             return;
         }
-        if matches!(job, Job::Restart(_) | Job::LoadTools(_) | Job::Install(_)) {
+        if matches!(
+            job,
+            Job::Restart(_) | Job::LoadTools(_) | Job::Install(_) | Job::TestConnection { .. }
+        ) {
             self.wait_for_server(job);
             return;
         }
@@ -344,7 +381,11 @@ impl Runner {
     fn run_job(&mut self, job: Job) -> (Result<Option<String>, ApiError>, bool) {
         match job {
             // Handled by `job` before it gets here.
-            Job::Start | Job::Restart(_) | Job::LoadTools(_) | Job::Install(_) => (Ok(None), false),
+            Job::Start
+            | Job::Restart(_)
+            | Job::LoadTools(_)
+            | Job::Install(_)
+            | Job::TestConnection { .. } => (Ok(None), false),
             Job::Refresh => (Ok(None), true),
             Job::SetEnabled { id, on } => {
                 let verb = if on { "enable" } else { "disable" };
@@ -459,11 +500,16 @@ impl Runner {
             Ok(c) => c.slow(),
             Err(e) => {
                 self.send(Msg::Offline(e.message.clone()));
-                if let Job::LoadTools(id) = job {
-                    self.send(Msg::Tools {
+                match job {
+                    Job::LoadTools(id) => self.send(Msg::Tools {
                         id,
                         result: Err(e.message),
-                    });
+                    }),
+                    Job::TestConnection { key, .. } => self.send(Msg::Test {
+                        key,
+                        state: TestState::Failed(e.message),
+                    }),
+                    _ => {}
                 }
                 return;
             }
@@ -500,6 +546,15 @@ impl Runner {
                         .map(|v| ToolInfo::from_list(&v))
                         .map_err(|e| e.message);
                     send(Msg::Tools { id, result });
+                }
+                Job::TestConnection { key, cfg } => {
+                    let conn = conn.with_timeout(TEST_WAIT);
+                    let body = serde_json::to_value(&*cfg).unwrap_or_default();
+                    let state = match conn.post("/api/servers/test", &body) {
+                        Ok(v) => parse_test(&v),
+                        Err(e) => TestState::Failed(e.to_string()),
+                    };
+                    send(Msg::Test { key, state });
                 }
                 _ => {}
             }

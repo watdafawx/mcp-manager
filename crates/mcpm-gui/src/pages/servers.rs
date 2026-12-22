@@ -7,7 +7,7 @@ use mcpm_core::model::{InstanceMode, PackageManager, Transport};
 use crate::app::App;
 use crate::form::{Kind, ServerForm};
 use crate::model::{RunState, ServerRow, format_time};
-use crate::state::{ToolsState, exposed_to, toggle_exposure};
+use crate::state::{TestState, ToolsState, exposed_to, toggle_exposure};
 use crate::theme::{self, Palette};
 use crate::worker::Job;
 
@@ -20,6 +20,8 @@ pub struct State {
     pristine: Option<ServerForm>,
     /// (server id, `servers_rev`) the form was last synced from.
     form_for: Option<(String, u64)>,
+    /// Scratch text of the add form's paste box.
+    paste: String,
     reveal: bool,
     reveal_applied: bool,
     confirm_remove: bool,
@@ -444,7 +446,10 @@ fn edit_pane(app: &mut App, ui: &mut Ui, pal: &Palette) {
     // secrets
     ui.add_space(4.0);
     let mut reveal = st.reveal;
-    let secrets_exist = !form.env.is_empty() || !form.headers.is_empty() || form.args.contains('=');
+    let secrets_exist = !form.env.is_empty()
+        || !form.headers.is_empty()
+        || !form.bearer.is_empty()
+        || form.args.contains('=');
     if secrets_exist
         && ui
             .checkbox(&mut reveal, "Reveal secrets")
@@ -603,6 +608,9 @@ fn edit_pane(app: &mut App, ui: &mut Ui, pal: &Palette) {
         if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
             st.form = st.pristine.clone();
         }
+        if let Some(form) = &st.form {
+            test_button(ui, &id, form, &mut app.data.test, &mut jobs, &mut errors);
+        }
         theme::right(ui, |ui| {
             if st.confirm_remove {
                 if theme::danger_button(ui, pal, "Really remove").clicked() {
@@ -618,6 +626,7 @@ fn edit_pane(app: &mut App, ui: &mut Ui, pal: &Palette) {
             }
         });
     });
+    test_result(ui, pal, &id, &app.data.test);
 
     // recent calls
     theme::section(ui, "Recent calls");
@@ -708,9 +717,11 @@ fn add_pane(app: &mut App, ui: &mut Ui) {
             });
         });
         ui.add_space(6.0);
+        paste_box(ui, form, &mut app.servers.paste);
         form_fields(ui, form, false, true);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
+            test_button(ui, "", form, &mut app.data.test, &mut jobs, &mut errors);
             if ui.button("Add").clicked() {
                 match form.to_config() {
                     Ok(cfg) => {
@@ -727,6 +738,7 @@ fn add_pane(app: &mut App, ui: &mut Ui) {
                 close = true;
             }
         });
+        test_result(ui, &Palette::of(ui), "", &app.data.test);
     }
     if let Some(id) = added {
         app.servers.adding = None;
@@ -739,6 +751,95 @@ fn add_pane(app: &mut App, ui: &mut Ui) {
     }
     for j in jobs {
         app.send(j);
+    }
+}
+
+// ---------- paste + test ----------
+
+/// A box that takes whatever was copied from a server's connection panel, a JSON snippet or a
+/// curl line, and fills the form from it.
+fn paste_box(ui: &mut Ui, form: &mut ServerForm, paste: &mut String) {
+    let r = ui.add(
+        egui::TextEdit::multiline(paste)
+            .hint_text("Paste a URL + token, or a JSON / curl snippet, to fill the form")
+            .desired_rows(2)
+            .desired_width(f32::INFINITY),
+    );
+    if r.changed() && !paste.trim().is_empty() {
+        if form.fill_from_paste(paste) {
+            paste.clear();
+        } else {
+            r.on_hover_text("No http(s) URL or command found in that text.");
+        }
+    }
+    ui.add_space(6.0);
+}
+
+/// "Test connection": connects once with the form as it is (nothing is saved) and reports.
+/// `key` is the server id being edited, `""` for the add form.
+fn test_button(
+    ui: &mut Ui,
+    key: &str,
+    form: &ServerForm,
+    test: &mut Option<(String, TestState)>,
+    jobs: &mut Vec<Job>,
+    errors: &mut Vec<String>,
+) {
+    let running = matches!(test, Some((k, TestState::Running)) if k == key);
+    if ui
+        .add_enabled(!running, egui::Button::new("Test connection"))
+        .on_hover_text("Connects once with these settings and lists the tools. Nothing is saved.")
+        .clicked()
+    {
+        // An id is not needed to try a config out.
+        let mut form = form.clone();
+        if form.id.trim().is_empty() {
+            form.id = "test".into();
+        }
+        match form.to_config() {
+            Ok(cfg) => {
+                *test = Some((key.to_string(), TestState::Running));
+                jobs.push(Job::TestConnection {
+                    key: key.to_string(),
+                    cfg: Box::new(cfg),
+                });
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+}
+
+fn test_result(ui: &mut Ui, pal: &Palette, key: &str, test: &Option<(String, TestState)>) {
+    let Some((k, state)) = test else { return };
+    if k != key {
+        return;
+    }
+    ui.add_space(4.0);
+    match state {
+        TestState::Running => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("connecting…");
+            });
+        }
+        TestState::Ok { tools, names, ms } => {
+            let more = if *tools > names.len() { ", …" } else { "" };
+            ui.label(
+                RichText::new(format!(
+                    "Connected in {ms} ms · {tools} tool{}{}",
+                    if *tools == 1 { "" } else { "s" },
+                    if names.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}{more}", names.join(", "))
+                    }
+                ))
+                .color(pal.ok),
+            );
+        }
+        TestState::Failed(e) => {
+            ui.label(RichText::new(format!("Failed: {e}")).color(pal.err));
+        }
     }
 }
 
@@ -808,6 +909,17 @@ fn form_fields(ui: &mut Ui, form: &mut ServerForm, editing: bool, secrets_visibl
                 fill(
                     ui,
                     egui::TextEdit::singleline(&mut form.url).hint_text("https://host/mcp"),
+                );
+            });
+            form_row(ui, "Bearer token", |ui| {
+                fill(
+                    ui,
+                    egui::TextEdit::singleline(&mut form.bearer)
+                        .password(true)
+                        .hint_text("optional"),
+                )
+                .on_hover_text(
+                    "Sent as `Authorization: Bearer <token>`. Paste the bare token or the whole header line.",
                 );
             });
         }
@@ -902,9 +1014,9 @@ fn form_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 /// Adds a text field exactly as wide as the space left in the row.
-fn fill(ui: &mut Ui, edit: egui::TextEdit<'_>) {
+fn fill(ui: &mut Ui, edit: egui::TextEdit<'_>) -> egui::Response {
     let w = ui.available_width();
-    ui.add(edit.desired_width(w));
+    ui.add(edit.desired_width(w))
 }
 
 fn kv_table(

@@ -1525,6 +1525,39 @@ async fn servers_added_through_the_api_start_with_nothing_pinned() {
     rig.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_endpoint_connects_without_saving_and_reports_failures() {
+    let rig = Rig::start().await;
+    // Works: lists the fake's tools, saves nothing (no id given, so it is not in the config).
+    let body = json!({ "transport": { "type": "stdio", "command": FAKE } });
+    let (code, v) = rig.api("POST", "/api/servers/test", Some(body)).await;
+    assert_eq!(code, 200);
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(v["tools"].as_u64().unwrap() > 0 && !v["names"].as_array().unwrap().is_empty());
+    assert!(rig.daemon().pool().list_servers(None).is_empty());
+    // A program that is not there: an answer with ok=false, not an HTTP error.
+    let body =
+        json!({ "id": "x", "transport": { "type": "stdio", "command": "mcpm-no-such-program" } });
+    let (code, v) = rig.api("POST", "/api/servers/test", Some(body)).await;
+    assert_eq!(code, 200);
+    assert_eq!(v["ok"], false);
+    assert!(!v["error"].as_str().unwrap().is_empty());
+    // Bad config (not an http url) is reported the same way.
+    let body = json!({ "id": "x", "transport": { "type": "http", "url": "ftp://h" } });
+    let (_, v) = rig.api("POST", "/api/servers/test", Some(body)).await;
+    assert_eq!(v["ok"], false);
+    // Needs the API token like every other route.
+    let r = rig
+        .http
+        .post(format!("{}/api/servers/test", rig.base))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    rig.stop().await;
+}
+
 /// "Install locally" against a stand-in `uv.cmd` that "installs" into a folder holding the fake
 /// server. Nothing real is installed.
 #[cfg(windows)]
